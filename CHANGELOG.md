@@ -24,6 +24,9 @@ Use `[repo]` for repository-wide changes (CI, templates, docs).
 
 ## Unreleased
 
+### [private-payment]
+- **Fixed**: README transfer gas matches BENCHMARK.md (~181K + ~730K verification, was ~2.6M).
+
 ### [repo]
 - **Changed**: every Noir PoC moves to nargo 1.0.0 and bb 6.0.0, and to `barretenberg-rs` 6.0.0 where it proves in-process (shielded-pool, shielded-pool-compliance, shielded-notes). Every `bb` call uses `-t evm`, and every `generate-verifiers.sh` passes `write_solidity_verifier -t evm --optimized`: the assembly verifier for the same zero-knowledge flavor. The proofs do not change, and `verify()` costs 71-81% less gas. A shielded-pool-compliance deposit goes from 4.31M to 1.26M gas, a transfer from 4.50M to 1.37M.
 - **Changed**: Noir libraries move to versions that compile on 1.0.0, which removed `u1`: `poseidon` v0.4.0, `binary_merkle_root` v0.0.2, `noir_bigcurve` v0.15.0, `bignum` v0.11.0 and `bb_proof_verification` v6.0.0. Hash outputs are unchanged: the committed Prover.toml files and the Rust and Solidity parity tests pass as before.

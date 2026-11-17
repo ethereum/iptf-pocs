@@ -40,7 +40,7 @@ See [REQUIREMENTS.md](./REQUIREMENTS.md) for the shared requirements both approa
 | Proving system        | UltraHonk via Noir/Barretenberg        | Plonky2 (recursive, transparent)             |
 | Trusted setup         | Universal (KZG SRS, not per-circuit)   | None                                         |
 | Operator required     | No, but compliance authority required  | Yes (block builder, validity prover)         |
-| Gas cost per transfer | ~2.6M (user pays directly)             | Off-chain (operator posts batched roots)     |
+| Gas cost per transfer | ~181K + ~730K verification (user pays) | Off-chain (operator posts batched roots)     |
 | Proof generation      | Sub-second, client-side                | Multi-second, mix of client-side + server-side |
 | Regulatory access     | Per-note viewing keys                  | Dual-key (viewing key for audits)            |
 | Client requirements   | Wallet with local proving              | SDK with network calls to operator services  |
