@@ -15,10 +15,7 @@
 
 mod common;
 
-use alloy::primitives::{
-    Bytes,
-    U256,
-};
+use alloy::primitives::U256;
 use ark_bn254::Fr;
 use ark_ff::{
     BigInteger,
@@ -35,7 +32,10 @@ use resilient_disbursement_rails::{
 };
 use x25519_dalek::PublicKey as X25519PublicKey;
 
-use crate::common::proof_backend::TestBackend;
+use crate::common::{
+    proof_backend::TestBackend,
+    trace::TraceSetup,
+};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_recipient_rejected() {
@@ -48,9 +48,25 @@ async fn wrong_recipient_rejected() {
     let cohort_size: u64 = 1;
     let (mut cards, m_pubs, pre_keys) = make_cohort(cohort_size as usize);
 
-    let (_reg, cohort_root_be, cohort_root_fr) = build_cohort_tree(&m_pubs);
-    publish_cohort_on_chain(&harness.provider, dep.registry, cohort_root_fr, &m_pubs)
+    let relay_seed = [0xf6u8; 32];
+    harness
+        .begin_trace(
+            &dep,
+            TraceSetup {
+                scenario: "disbursement_redirected_payout_refused",
+                title: "A relay cannot redirect a payout",
+                summary: "The funder puts 1 mUSDC into the shielded pool for a cohort of 1 smartcard. The relay keeps Recipient 1's valid claim but points the payout at its own account; the contract refuses it, and the 1 mUSDC stays in the pool.",
+                cohort: &m_pubs,
+                extras: &[],
+                relay_key: relay_seed,
+                simplifications: &[],
+                differs_under_mock: false,
+            },
+        )
         .await;
+
+    let (_reg, cohort_root_be, cohort_root_fr) = build_cohort_tree(&m_pubs);
+    publish_cohort_on_chain(&harness, dep.registry, cohort_root_fr, &m_pubs).await;
 
     let per_recipient = U256Be::from_u64(1_000_000);
     let close_time: u64 = 2_000_000_000;
@@ -72,7 +88,7 @@ async fn wrong_recipient_rejected() {
     .await;
 
     let funder = build_funder_with_multisig(&dep, &harness);
-    let relay_secret = relay_secret_from_seed([0xf6u8; 32]);
+    let relay_secret = relay_secret_from_seed(relay_seed);
     let relay_pub = X25519PublicKey::from(&relay_secret);
     let signed_at_unix = harness_now_unix();
     let signed_roster = build_signed_relay_roster(&funder, &relay_pub, signed_at_unix);
@@ -143,24 +159,9 @@ async fn wrong_recipient_rejected() {
 
     // Submit. Claim contract asserts pool.recipient == destination;
     // attacker_recipient != destination, so revert with BadPoolBinding.
-    let owner = harness.owner_provider(0);
-    let cc = IClaimContract::new(dep.claim_contract, &owner);
-    let outcome = cc
-        .claim(
-            Bytes::from(bundle.claim_proof.clone()),
-            bundle.claim_public_inputs,
-            Bytes::from(bundle.pool_proof.clone()),
-            bundle.pool_public_inputs,
-        )
-        .send()
-        .await;
-    match outcome {
-        Err(_) => { /* ok */ }
-        Ok(tx) => {
-            let r = tx.get_receipt().await.unwrap();
-            assert!(!r.status(), "wrong-recipient claim must revert");
-        }
-    }
+    submit_claim_from_owner(&harness, &dep, &bundle, 0)
+        .await
+        .expect_err("a payout redirected away from the destination is refused");
 
     let bal = IShieldedPool::new(dep.pool, &harness.provider)
         .balance(dep.claim_contract)
@@ -171,4 +172,5 @@ async fn wrong_recipient_rejected() {
 
     let _ = use_mock;
     let _ = Fr::from(0u64); // keep ark_bn254 import live in mock paths
+    harness.trace.finish().await;
 }

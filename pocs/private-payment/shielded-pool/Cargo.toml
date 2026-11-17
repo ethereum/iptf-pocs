@@ -30,3 +30,8 @@ base64 = "0.22"
 flate2 = "1"
 sha2 = "0.10"
 tokio-test = "0.4"
+trace-recorder = { path = "../../../crates/trace-recorder" }
+
+[features]
+# Writes the end-to-end run to `traces/<scenario>.jsonl`.
+trace = []

@@ -11,6 +11,11 @@
 //!   IMAGE_IDs and seals to contracts. On-chain uses MockRiscZeroVerifier;
 //!   swapping to a Groth16 verifier requires Bonsai or x86 for proof compression.
 //!
+//! - **Groth16** (`--features groth16`, without `RISC0_DEV_MODE`): proves each step
+//!   locally as a Groth16 receipt (STARK in process, wrap in the
+//!   `risczero/risc0-groth16-prover` docker image) and deploys the real
+//!   `RiscZeroGroth16Verifier` from risc0-ethereum.
+//!
 //! In both modes, all roots, amounts, and hashes are computed from real off-chain
 //! state via the host library.
 //!
@@ -28,16 +33,20 @@
 //!
 //! # Real proofs (requires compiled guest ELFs):
 //! cd pocs/diy-validium && RISC0_DEV_MODE=1 cargo test --test e2e_integration -- --nocapture
+//!
+//! # Groth16 proofs, real on-chain verifier:
+//! cd pocs/diy-validium && cargo test --release --features groth16 --test e2e_integration -- --nocapture
 //! ```
 
 use std::path::PathBuf;
 
 use alloy::{
+    consensus::Transaction as _,
     network::{EthereumWallet, TransactionBuilder},
     node_bindings::Anvil,
     primitives::{Address, Bytes, FixedBytes, U256},
     providers::{Provider, ProviderBuilder},
-    rpc::types::TransactionRequest,
+    rpc::types::{TransactionReceipt, TransactionRequest},
     signers::local::PrivateKeySigner,
     sol,
     sol_types::{SolCall, SolValue},
@@ -144,16 +153,40 @@ async fn eth_call(provider: &impl Provider, to: Address, calldata: Vec<u8>) -> B
     provider.call(tx).await.expect("eth_call failed")
 }
 
-/// Send a state-changing transaction, wait for receipt.
-async fn eth_send(provider: &impl Provider, to: Address, calldata: Vec<u8>) {
+/// Send a state-changing transaction, wait for receipt, assert it succeeded.
+async fn eth_send(provider: &impl Provider, to: Address, calldata: Vec<u8>) -> TransactionReceipt {
     let tx = TransactionRequest::default().to(to).with_input(calldata);
-    provider
+    let receipt = provider
         .send_transaction(tx)
         .await
         .expect("Failed to send tx")
         .get_receipt()
         .await
         .expect("Failed to get receipt");
+    assert!(receipt.status(), "tx {} reverted", receipt.transaction_hash);
+    receipt
+}
+
+/// Print a proof-carrying tx and assert its seal sits verbatim in the calldata.
+async fn report_seal_tx(provider: &impl Provider, receipt: &TransactionReceipt, seal: &[u8]) {
+    if seal.is_empty() {
+        return;
+    }
+    let tx = provider
+        .get_transaction_by_hash(receipt.transaction_hash)
+        .await
+        .expect("eth_getTransactionByHash failed")
+        .expect("tx not found");
+    assert!(
+        tx.input().windows(seal.len()).any(|w| w == seal),
+        "seal not found verbatim in calldata"
+    );
+    println!(
+        "  tx {} gas={} seal={} bytes (verbatim in calldata)",
+        receipt.transaction_hash,
+        receipt.gas_used,
+        seal.len()
+    );
 }
 
 /// Send a state-changing transaction, return whether it succeeded (no panic on revert).
@@ -171,6 +204,18 @@ async fn get_state_root(provider: &impl Provider, addr: Address) -> FixedBytes<3
 // ---------------------------------------------------------------------------
 // Real RISC Zero proof helpers (only called when guest ELFs are available)
 // ---------------------------------------------------------------------------
+
+/// Prove `elf` as a Groth16 receipt (a fake receipt under `RISC0_DEV_MODE`) and verify it.
+fn prove(env: risc0_zkvm::ExecutorEnv, elf: &[u8], id: [u32; 8]) -> risc0_zkvm::Receipt {
+    let start = std::time::Instant::now();
+    let receipt = risc0_zkvm::default_prover()
+        .prove_with_opts(env, elf, &risc0_zkvm::ProverOpts::groth16())
+        .unwrap()
+        .receipt;
+    println!("  Proved in {:.1?}", start.elapsed());
+    receipt.verify(id).unwrap();
+    receipt
+}
 
 /// Run the real RISC Zero prover for a transfer, verify receipt, return journal.
 #[allow(clippy::too_many_arguments)]
@@ -219,10 +264,7 @@ fn prove_transfer(
         .build()
         .unwrap();
 
-    let prover = risc0_zkvm::default_prover();
-    let prove_info = prover.prove(env, methods::TRANSFER_ELF).unwrap();
-    let receipt = prove_info.receipt;
-    receipt.verify(methods::TRANSFER_ID).unwrap();
+    let receipt = prove(env, methods::TRANSFER_ELF, methods::TRANSFER_ID);
     let seal = risc0_ethereum_contracts::encode_seal(&receipt).unwrap();
     let journal = TransferJournal::from_bytes(&receipt.journal.bytes).unwrap();
     (journal, Bytes::from(seal))
@@ -260,10 +302,7 @@ fn prove_withdrawal(
         .build()
         .unwrap();
 
-    let prover = risc0_zkvm::default_prover();
-    let prove_info = prover.prove(env, methods::WITHDRAWAL_ELF).unwrap();
-    let receipt = prove_info.receipt;
-    receipt.verify(methods::WITHDRAWAL_ID).unwrap();
+    let receipt = prove(env, methods::WITHDRAWAL_ELF, methods::WITHDRAWAL_ID);
     let seal = risc0_ethereum_contracts::encode_seal(&receipt).unwrap();
     let journal = WithdrawalJournal::from_bytes(&receipt.journal.bytes).unwrap();
     (journal, Bytes::from(seal))
@@ -297,10 +336,7 @@ fn prove_disclosure(
         .build()
         .unwrap();
 
-    let prover = risc0_zkvm::default_prover();
-    let prove_info = prover.prove(env, methods::DISCLOSURE_ELF).unwrap();
-    let receipt = prove_info.receipt;
-    receipt.verify(methods::DISCLOSURE_ID).unwrap();
+    let receipt = prove(env, methods::DISCLOSURE_ELF, methods::DISCLOSURE_ID);
     let seal = risc0_ethereum_contracts::encode_seal(&receipt).unwrap();
     let journal = DisclosureJournal::from_bytes(&receipt.journal.bytes).unwrap();
     (journal, Bytes::from(seal))
@@ -328,10 +364,12 @@ fn prove_membership(
         .build()
         .unwrap();
 
-    let prover = risc0_zkvm::default_prover();
-    let prove_info = prover.prove(env, methods::MEMBERSHIP_ELF).unwrap();
-    let receipt = prove_info.receipt;
-    receipt.verify(methods::MEMBERSHIP_ID).unwrap();
+    let receipt = prove(env, methods::MEMBERSHIP_ELF, methods::MEMBERSHIP_ID);
+    assert_eq!(
+        receipt.journal.bytes,
+        [expected_root.as_slice(), pubkey].concat(),
+        "membership journal must equal abi.encodePacked(allowlistRoot, pubkey)"
+    );
     let seal = risc0_ethereum_contracts::encode_seal(&receipt).unwrap();
     Bytes::from(seal)
 }
@@ -351,6 +389,9 @@ async fn e2e_full_lifecycle() {
     } else {
         println!("\n  Mock proofs (guest ELFs not compiled, set RISC0_SKIP_BUILD=0 to enable)");
     }
+
+    // Real on-chain verifier only for real Groth16 seals (dev mode yields fake seals).
+    let real_verifier = cfg!(feature = "groth16") && !risc0_zkvm::ProverOpts::default().dev_mode();
 
     // Compute IMAGE_IDs for contract deployment
     let (transfer_image_id, membership_image_id, withdrawal_image_id, disclosure_image_id) =
@@ -427,9 +468,26 @@ async fn e2e_full_lifecycle() {
     let bridge_bc = load_artifact_bytecode("ValidiumBridge.sol", "ValidiumBridge");
     let disclosure_bc = load_artifact_bytecode("DisclosureVerifier.sol", "DisclosureVerifier");
 
-    // Deploy MockRiscZeroVerifier (no constructor args)
-    let verifier_addr = deploy(&provider, &mock_verifier_bc, &[]).await;
-    println!("  MockRiscZeroVerifier: {verifier_addr}");
+    let verifier_addr = if real_verifier {
+        // RiscZeroGroth16Verifier(controlRoot, bn254ControlId); the contract takes
+        // the BN254 control ID byte-reversed relative to risc0-zkvm.
+        let params = risc0_zkvm::Groth16ReceiptVerifierParameters::default();
+        let mut bn254_control_id = params.bn254_control_id.as_bytes().to_vec();
+        bn254_control_id.reverse();
+        let args = (
+            FixedBytes::<32>::from_slice(params.control_root.as_bytes()),
+            FixedBytes::<32>::from_slice(&bn254_control_id),
+        )
+            .abi_encode_params();
+        let bc = load_artifact_bytecode("RiscZeroGroth16Verifier.sol", "RiscZeroGroth16Verifier");
+        let addr = deploy(&provider, &bc, &args).await;
+        println!("  RiscZeroGroth16Verifier: {addr}");
+        addr
+    } else {
+        let addr = deploy(&provider, &mock_verifier_bc, &[]).await;
+        println!("  MockRiscZeroVerifier: {addr}");
+        addr
+    };
 
     // Deploy MockERC20 (no constructor args)
     let token_addr = deploy(&provider, &mock_erc20_bc, &[]).await;
@@ -525,18 +583,41 @@ async fn e2e_full_lifecycle() {
         Bytes::new()
     };
 
+    // Negative control: the real verifier must reject a seal with one flipped bit.
+    // Simulated with eth_call: a failed send would still consume a cached nonce.
+    if real_verifier {
+        let mut bad_seal = membership_seal.to_vec();
+        *bad_seal.last_mut().unwrap() ^= 1;
+        let calldata = depositCall {
+            amount: U256::from(deposit_amount),
+            pubkey: FixedBytes::from(alice_pubkey),
+            membershipSeal: bad_seal.into(),
+        }
+        .abi_encode();
+        let tx = TransactionRequest::default()
+            .from(deployer_addr)
+            .to(bridge_addr)
+            .with_input(calldata);
+        assert!(
+            provider.call(tx).await.is_err(),
+            "tampered membership seal should be rejected"
+        );
+        println!("  Tampered membership seal rejected by RiscZeroGroth16Verifier");
+    }
+
     // Deposit with membership seal
-    eth_send(
+    let receipt = eth_send(
         &provider,
         bridge_addr,
         depositCall {
             amount: U256::from(deposit_amount),
             pubkey: FixedBytes::from(alice_pubkey),
-            membershipSeal: membership_seal,
+            membershipSeal: membership_seal.clone(),
         }
         .abi_encode(),
     )
     .await;
+    report_seal_tx(&provider, &receipt, &membership_seal).await;
 
     // Verify: bridge holds tokens
     let resp = eth_call(
@@ -624,17 +705,18 @@ async fn e2e_full_lifecycle() {
     };
 
     // Execute on-chain
-    eth_send(
+    let receipt = eth_send(
         &provider,
         tv_addr,
         executeTransferCall {
-            seal: transfer_seal,
+            seal: transfer_seal.clone(),
             oldRoot: initial_root_b32,
             newRoot: transfer_new_root_b32,
         }
         .abi_encode(),
     )
     .await;
+    report_seal_tx(&provider, &receipt, &transfer_seal).await;
 
     let tv_root_after = get_state_root(&provider, tv_addr).await;
     assert_eq!(
@@ -720,11 +802,11 @@ async fn e2e_full_lifecycle() {
         Bytes::new()
     };
 
-    eth_send(
+    let receipt = eth_send(
         &provider,
         bridge_addr,
         withdrawCall {
-            seal: withdrawal_seal,
+            seal: withdrawal_seal.clone(),
             oldRoot: initial_root_b32,
             newRoot: bridge_new_root_b32,
             amount: withdraw_amount,
@@ -733,6 +815,7 @@ async fn e2e_full_lifecycle() {
         .abi_encode(),
     )
     .await;
+    report_seal_tx(&provider, &receipt, &withdrawal_seal).await;
 
     // Verify: bridge stateRoot updated
     let br_root_after_withdraw = get_state_root(&provider, bridge_addr).await;
@@ -805,11 +888,11 @@ async fn e2e_full_lifecycle() {
 
     let dv_root_before = get_state_root(&provider, dv_addr).await;
 
-    eth_send(
+    let receipt = eth_send(
         &provider,
         dv_addr,
         verifyDisclosureCall {
-            seal: disclosure_seal,
+            seal: disclosure_seal.clone(),
             root: initial_root_b32,
             threshold,
             disclosureKeyHash: FixedBytes::from(disclosure_key_hash),
@@ -817,6 +900,7 @@ async fn e2e_full_lifecycle() {
         .abi_encode(),
     )
     .await;
+    report_seal_tx(&provider, &receipt, &disclosure_seal).await;
 
     let dv_root_after = get_state_root(&provider, dv_addr).await;
     assert_eq!(
@@ -830,12 +914,12 @@ async fn e2e_full_lifecycle() {
     // ===================================================================
     println!("\n=== Step 7: Replay protection ===");
 
-    // Replay the Step 4 transfer — oldRoot is now stale on TransferVerifier
+    // Replay the Step 4 transfer (same seal) — oldRoot is now stale on TransferVerifier
     let succeeded = eth_send_may_fail(
         &provider,
         tv_addr,
         executeTransferCall {
-            seal: Bytes::new(),
+            seal: transfer_seal,
             oldRoot: initial_root_b32,
             newRoot: transfer_new_root_b32,
         }

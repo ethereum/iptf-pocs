@@ -6,6 +6,8 @@ libs = ["dependencies"]
 solc_version = "0.8.24"
 remappings = [
     "forge-std/=dependencies/forge-std-1.9.6/",
+    "risc0-ethereum/=dependencies/risc0-ethereum-3.0.1/contracts/src/",
+    "openzeppelin/contracts/=dependencies/@openzeppelin-contracts-5.1.0/",
 ]
 
 [soldeer]
@@ -14,3 +16,5 @@ remappings_location = "config"
 
 [dependencies]
 forge-std = "1.9.6"
+risc0-ethereum = { version = "3.0.1", git = "https://github.com/risc0/risc0-ethereum.git", tag = "v3.0.1" }
+"@openzeppelin-contracts" = "5.1.0"

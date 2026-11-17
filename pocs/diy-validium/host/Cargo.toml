@@ -16,8 +16,16 @@ hex.workspace = true
 # Local methods crate for guest ELF binaries
 methods = { path = "../methods" }
 
+[features]
+# In-process prover, needed for local Groth16 proofs (wrap runs in docker).
+# `e2e_integration` then deploys the real RiscZeroGroth16Verifier.
+groth16 = ["risc0-zkvm/prove"]
+# Writes the demo traces to ../traces/ (needs real proofs: --release --features groth16,trace).
+trace = []
+
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
 alloy = { version = "1", features = ["node-bindings", "sol-types", "contract", "json-abi", "signer-local", "provider-http"] }
 serde_json = "1.0"
 risc0-ethereum-contracts = "3.0"
+trace-recorder = { path = "../../../crates/trace-recorder" }

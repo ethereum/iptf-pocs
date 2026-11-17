@@ -89,9 +89,14 @@ aws-nitro-enclaves-nsm-api = { version = "0.4", features = ["nix"], optional = t
 tokio-vsock = { version = "0.7", optional = true }
 serde_bytes = "0.11"
 
+[dev-dependencies]
+trace-recorder = { path = "../../../crates/trace-recorder" }
+
 [features]
 default = ["mock-tee"]
 mock-tee = []
+# Records the e2e scenarios as `traces/<scenario>.jsonl`.
+trace = []
 nitro = ["dep:aws-nitro-enclaves-nsm-api", "dep:tokio-vsock"]
 tdx = []         # future: virtee/tdx for real attestation
 sev-snp = []     # future: virtee/sev for real attestation

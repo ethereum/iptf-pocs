@@ -25,6 +25,6 @@ fn main() {
     let computed_root = compute_root(leaf, &path, &indices);
     assert_eq!(computed_root, expected_root, "Merkle root mismatch");
 
-    risc0_zkvm::guest::env::commit(&expected_root);
-    risc0_zkvm::guest::env::commit(&pubkey);
+    risc0_zkvm::guest::env::commit_slice(&expected_root);
+    risc0_zkvm::guest::env::commit_slice(&pubkey);
 }

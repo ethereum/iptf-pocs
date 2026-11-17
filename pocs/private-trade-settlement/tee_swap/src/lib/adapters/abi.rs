@@ -36,6 +36,13 @@ sol! {
         event NoteCreated(bytes32 indexed commitment);
 
         event NoteSpent(bytes32 indexed nullifier);
+
+        error InvalidProof();
+        error NullifierAlreadySpent();
+        error InvalidRoot();
+        error ClaimExpired();
+        error RefundNotReady();
+        error OnlyOwner();
     }
 
     #[sol(rpc)]

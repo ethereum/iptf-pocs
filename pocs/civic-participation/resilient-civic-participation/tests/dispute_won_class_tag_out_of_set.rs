@@ -317,7 +317,11 @@ async fn dispute_won_class_tag_out_of_set_anvil_real() {
         closeAtBlock: close_at_block,
         bounty,
     };
-    let returned_id = chain.register(params).await.expect("register on chain");
+    let returned_id = chain
+        .register(params)
+        .await
+        .expect("register on chain")
+        .petition_id;
     assert_eq!(returned_id, petition_id);
     eprintln!("  registered 0x{}", hex::encode(petition_id));
 

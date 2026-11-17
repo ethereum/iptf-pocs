@@ -18,6 +18,7 @@ use alloy::{
         Provider,
         ProviderBuilder,
     },
+    rpc::types::TransactionReceipt,
     signers::local::PrivateKeySigner,
     sol,
 };
@@ -140,6 +141,13 @@ pub enum ChainRegistryError {
     EventNotFound(&'static str),
 }
 
+/// A confirmed `register` call: the id the registry derived, and the receipt.
+#[derive(Debug)]
+pub struct Registration {
+    pub petition_id: PetitionId,
+    pub receipt: TransactionReceipt,
+}
+
 #[derive(Clone)]
 pub struct ChainPetitionRegistry {
     pub provider: DynProvider,
@@ -165,7 +173,7 @@ impl ChainPetitionRegistry {
     pub async fn register(
         &self,
         params: IPetitionRegistry::PetitionParams,
-    ) -> Result<PetitionId, ChainRegistryError> {
+    ) -> Result<Registration, ChainRegistryError> {
         let contract = IPetitionRegistry::new(self.address, &self.provider);
         let receipt = contract
             .register(params)
@@ -175,12 +183,21 @@ impl ChainPetitionRegistry {
             .get_receipt()
             .await
             .map_err(|e| ChainRegistryError::Rpc(format!("register receipt: {e}")))?;
-        for log in receipt.logs() {
-            if let Ok(ev) = log.log_decode::<IPetitionRegistry::PetitionRegistered>() {
-                return Ok(ev.inner.petitionId.0);
-            }
-        }
-        Err(ChainRegistryError::EventNotFound("PetitionRegistered"))
+        let petition_id = receipt
+            .logs()
+            .iter()
+            .find_map(|log| {
+                log.log_decode::<IPetitionRegistry::PetitionRegistered>()
+                    .ok()
+            })
+            .ok_or(ChainRegistryError::EventNotFound("PetitionRegistered"))?
+            .inner
+            .petitionId
+            .0;
+        Ok(Registration {
+            petition_id,
+            receipt,
+        })
     }
 
     /// Submit the batch as an EIP-4844 blob transaction; sidecar binds to `pi.batch_versioned_hash`.
@@ -191,7 +208,7 @@ impl ChainPetitionRegistry {
         kzg_commitment: Vec<u8>,
         kzg_proofs: Vec<u8>,
         sidecar: BlobTransactionSidecar,
-    ) -> Result<(), ChainRegistryError> {
+    ) -> Result<TransactionReceipt, ChainRegistryError> {
         let contract = IPetitionRegistry::new(self.address, &self.provider);
         let pi_sol = batch_public_inputs_to_sol(&pi);
         let mut tx = contract
@@ -215,7 +232,7 @@ impl ChainPetitionRegistry {
         if !receipt.status() {
             return Err(ChainRegistryError::Rpc("publishBatch reverted".into()));
         }
-        Ok(())
+        Ok(receipt)
     }
 
     pub async fn resolve(
@@ -223,7 +240,7 @@ impl ChainPetitionRegistry {
         petition_id: PetitionId,
         pi: ResolutionPublicInputs,
         resolution_proof: Vec<u8>,
-    ) -> Result<(), ChainRegistryError> {
+    ) -> Result<TransactionReceipt, ChainRegistryError> {
         let contract = IPetitionRegistry::new(self.address, &self.provider);
         let pi_sol = resolution_public_inputs_to_sol(&pi);
         let receipt = contract
@@ -241,7 +258,7 @@ impl ChainPetitionRegistry {
         if !receipt.status() {
             return Err(ChainRegistryError::Rpc("resolve reverted".into()));
         }
-        Ok(())
+        Ok(receipt)
     }
 
     /// Submit a dispute against `batch_index`. Returns the `BatchRepudiated`

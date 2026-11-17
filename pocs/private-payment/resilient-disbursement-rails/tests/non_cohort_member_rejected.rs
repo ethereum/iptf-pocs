@@ -11,9 +11,10 @@
 //!     differ, so the contract reverts with `BadHeaderBinding`. The
 //!     mock verifier returns true regardless of inputs but the contract
 //!     rejects before unshield.
-//!   - in real mode, the BBProver's claim circuit Merkle membership
-//!     constraint fails because C's `M` is not in the genuine cohort
-//!     tree; proof generation returns ProofError::Generation.
+//!   - in real mode, the claim circuit has no satisfying witness: the
+//!     card signed a voucher over the genuine cohort root, which the
+//!     forged path does not reach. Proof generation fails and the relay
+//!     sends nothing.
 //!
 //! Either way: funds do not move and the pool balance stays unchanged.
 
@@ -49,9 +50,14 @@ use resilient_disbursement_rails::{
 };
 use x25519_dalek::PublicKey as X25519PublicKey;
 
-use crate::common::proof_backend::{
-    TestBackend,
-    is_mock_mode,
+use crate::common::{
+    proof_backend::TestBackend,
+    trace::{
+        Act,
+        Attempt,
+        Extra,
+        TraceSetup,
+    },
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -73,9 +79,27 @@ async fn non_cohort_member_rejected() {
     let m_c = decode_export_key_response(&card_c.transmit(&encode_export_key()).unwrap())
         .unwrap();
 
-    let (_reg, cohort_root_be, cohort_root_fr) = build_cohort_tree(&m_pubs);
-    publish_cohort_on_chain(&harness.provider, dep.registry, cohort_root_fr, &m_pubs)
+    let relay_seed = [0xd3u8; 32];
+    harness
+        .begin_trace(
+            &dep,
+            TraceSetup {
+                scenario: "disbursement_outsider_card_refused",
+                title: "A card outside the cohort cannot claim",
+                summary: "The funder puts 2 mUSDC into the shielded pool for a cohort of 2 smartcards. A card the registry never enrolled signs a voucher, the relay cannot build a valid claim from it, and the 2 mUSDC stays in the pool.",
+                cohort: &m_pubs,
+                extras: &[Extra::Outsider(m_c)],
+                relay_key: relay_seed,
+                simplifications: &[
+                    "The relay builds the outsider's claim against a forged one-card cohort that holds the outsider's card, because the published cohort has no entry for it.",
+                ],
+                differs_under_mock: true,
+            },
+        )
         .await;
+
+    let (_reg, cohort_root_be, cohort_root_fr) = build_cohort_tree(&m_pubs);
+    publish_cohort_on_chain(&harness, dep.registry, cohort_root_fr, &m_pubs).await;
 
     let per_recipient = U256Be::from_u64(1_000_000);
     let close_time: u64 = 2_000_000_000;
@@ -154,7 +178,7 @@ async fn non_cohort_member_rejected() {
         .unwrap();
 
     let funder = build_funder_with_multisig(&dep, &harness);
-    let relay_secret = relay_secret_from_seed([0xd3u8; 32]);
+    let relay_secret = relay_secret_from_seed(relay_seed);
     let relay_pub = X25519PublicKey::from(&relay_secret);
     let signed_at_unix = harness_now_unix();
     let signed_roster = build_signed_relay_roster(&funder, &relay_pub, signed_at_unix);
@@ -165,69 +189,42 @@ async fn non_cohort_member_rejected() {
         .unwrap()
         .address();
 
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = is_mock_mode();
-        let _ = build_claim_with_snapshots(
-            &backend,
-            &mut card_c,
-            pre_key_c,
-            1,
-            attacker_cohort,
-            0,
-            attacker_pool,
-            0,
-            &header,
-            &funder_sig,
-            &signed_roster,
-            &relay_secret,
-            relay_addr,
-            &funder_owners,
-            FUNDER_THRESHOLD,
-        );
-    }));
-
-    if result.is_ok() && use_mock {
-        // Mock mode: bundle was built; submitting must revert on-chain
-        // because the bundle's `cohort_root` PI is the attacker's root,
-        // mismatched with header.cohort_root.
-        let mut attacker_cohort2 = LeanImtMerkleStore::new();
-        attacker_cohort2.insert(m_packed_c);
-        let attacker_root_fr2 = attacker_cohort2.root().expect("attacker cohort root");
-        let attacker_root_be2 = {
-            let bigint = attacker_root_fr2.into_bigint();
-            let le = bigint.to_bytes_le();
-            let mut be = [0u8; 32];
-            for i in 0..32 {
-                be[i] = le[31 - i];
-            }
-            be
-        };
-        let attacker_pool2 =
-            SnapshotPool::new(vec![m_c_commitment_be], header.claim_contract_address);
-        let attacker_cohort_b =
-            SnapshotCohort::from_m_packed(&[m_packed_c], attacker_root_be2);
-
-        let bundle = build_claim_with_snapshots(
-            &backend,
-            &mut card_c,
-            pre_key_c,
-            1,
-            attacker_cohort_b,
-            0,
-            attacker_pool2,
-            0,
-            &header,
-            &funder_sig,
-            &signed_roster,
-            &relay_secret,
-            relay_addr,
-            &funder_owners,
-            FUNDER_THRESHOLD,
-        );
-        let outcome = submit_claim_from_owner(&harness, &dep, &bundle, 0).await;
-        match outcome {
-            Err(_) => { /* ok */ }
-            Ok(r) => assert!(!r.status(), "non-cohort claim should revert"),
+    match try_build_claim_with_snapshots(
+        &backend,
+        &mut card_c,
+        pre_key_c,
+        1,
+        attacker_cohort,
+        0,
+        attacker_pool,
+        0,
+        &header,
+        &funder_sig,
+        &signed_roster,
+        &relay_secret,
+        relay_addr,
+        &funder_owners,
+        FUNDER_THRESHOLD,
+    ) {
+        // Mock mode: the bundle's `cohort_root` PI is the attacker's root,
+        // mismatched with header.cohort_root, so the contract refuses it.
+        Ok(bundle) => {
+            assert!(use_mock, "the real claim circuit proves no outsider claim");
+            submit_claim_from_owner(&harness, &dep, &bundle, 0)
+                .await
+                .expect_err("a claim against a forged cohort root is refused");
+        }
+        Err(refusal) => {
+            assert!(!use_mock, "the mock prover accepts any witness");
+            harness.trace.record(Act::Voucher(&refusal.envelope)).await;
+            harness
+                .trace
+                .record(Act::ProverRefused {
+                    envelope: &refusal.envelope,
+                    error: &refusal.error,
+                    attempt: Attempt::OutsiderClaim,
+                })
+                .await;
         }
     }
 
@@ -242,4 +239,5 @@ async fn non_cohort_member_rejected() {
         pool_balance_after,
         u256_be_to_alloy(&per_recipient) * U256::from(cohort_size)
     );
+    harness.trace.finish().await;
 }

@@ -8,6 +8,8 @@ import {TransferVerifier} from "../src/TransferVerifier.sol";
 import {ValidiumBridge} from "../src/ValidiumBridge.sol";
 import {DisclosureVerifier} from "../src/DisclosureVerifier.sol";
 import {IRiscZeroVerifier} from "../src/interfaces/IRiscZeroVerifier.sol";
+import {RiscZeroGroth16Verifier} from "risc0-ethereum/groth16/RiscZeroGroth16Verifier.sol";
+import {ControlID} from "risc0-ethereum/groth16/ControlID.sol";
 
 /// @notice Mock RISC Zero verifier for local/testnet use. Accepts all proofs.
 contract MockRiscZeroVerifier is IRiscZeroVerifier {
@@ -23,7 +25,9 @@ contract MockRiscZeroVerifier is IRiscZeroVerifier {
 ///      forge-std's StdToml / Config pattern used in pocs/private-payment/.
 ///
 ///      Environment variables:
-///        VERIFIER_ADDRESS — existing RISC Zero verifier (deploys MockRiscZeroVerifier if unset)
+///        VERIFIER_ADDRESS — existing RISC Zero verifier (deploys a new one if unset)
+///        REAL_VERIFIER    — if true and VERIFIER_ADDRESS is unset, deploy RiscZeroGroth16Verifier
+///                           instead of MockRiscZeroVerifier (defaults to false)
 ///        TOKEN_ADDRESS    — ERC20 token for bridge (skips bridge deployment if unset)
 ///        ALLOWLIST_ROOT   — Merkle root for bridge allowlist (defaults to bytes32(0))
 ///        ACCOUNTS_ROOT    — initial account state root (defaults to bytes32(0))
@@ -49,7 +53,10 @@ contract Deploy is Script {
 
         vm.startBroadcast();
 
-        if (verifierAddr == address(0)) {
+        if (verifierAddr == address(0) && vm.envOr("REAL_VERIFIER", false)) {
+            verifierAddr = address(new RiscZeroGroth16Verifier(ControlID.CONTROL_ROOT, ControlID.BN254_CONTROL_ID));
+            console.log("Deployed RiscZeroGroth16Verifier at:", verifierAddr);
+        } else if (verifierAddr == address(0)) {
             MockRiscZeroVerifier mock = new MockRiscZeroVerifier();
             verifierAddr = address(mock);
             console.log("Deployed MockRiscZeroVerifier at:", verifierAddr);

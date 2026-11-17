@@ -37,3 +37,8 @@ alloy = { version = "1", features = [
     "transport-http",
     "rpc-types",
 ] }
+trace-recorder = { path = "../../../crates/trace-recorder" }
+
+[features]
+# Writes the traced scenario to `traces/voprf_enrollment_and_age_proof.jsonl`.
+trace = []

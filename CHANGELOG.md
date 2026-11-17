@@ -24,6 +24,11 @@ Use `[repo]` for repository-wide changes (CI, templates, docs).
 
 ## Unreleased
 
+### [repo]
+- **Added**: demo traces from real proofs for shielded-pool (3), shielded-pool-extension (5), resilient-disbursement-rails (8), resilient-private-identity (4), resilient-civic-participation (6), tee_swap (4) and diy-validium (7). Each test run re-checks its trace; `--features trace` re-records it.
+- **Fixed**: diy-validium's membership guest serialized its journal word by word, so it never matched the 64 bytes the bridge checks; `e2e_escape_hatch` deposited for one account only.
+- **Changed**: diy-validium deploys the real `RiscZeroGroth16Verifier` when `REAL_VERIFIER=true`.
+
 ### [private-payment]
 - **Fixed**: README transfer gas matches BENCHMARK.md (~181K + ~730K verification, was ~2.6M).
 

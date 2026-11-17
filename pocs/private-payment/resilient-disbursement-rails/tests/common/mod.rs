@@ -132,6 +132,7 @@ use resilient_disbursement_rails::{
         ClaimWitness,
         CohortMerklePath,
         EcdsaSignature,
+        EncryptedVoucher,
         PoolMerklePath,
         PoolWithdrawWitness,
         RoundHeader,
@@ -142,6 +143,12 @@ use resilient_disbursement_rails::{
 };
 
 pub mod proof_backend;
+pub mod trace;
+
+use trace::{
+    Act,
+    Tracer,
+};
 
 // alloy bindings for the deployed contracts.
 sol! {
@@ -261,6 +268,9 @@ pub struct AnvilHarness {
     pub owners: Vec<DynProvider>,
     pub use_mock: bool,
     pub chain_id: u64,
+    /// `funderResidualDestination`: anvil account 7, which plays no other role.
+    pub residual_destination: AlloyAddress,
+    pub trace: Tracer,
 }
 
 impl AnvilHarness {
@@ -301,6 +311,7 @@ impl AnvilHarness {
             })
             .collect();
 
+        let residual_destination = anvil.addresses()[7];
         Self {
             anvil,
             endpoint,
@@ -310,12 +321,19 @@ impl AnvilHarness {
             owners,
             use_mock,
             chain_id,
+            residual_destination,
+            trace: Tracer::default(),
         }
     }
 
     /// Get a provider for one of the seven anvil owner accounts.
     pub fn owner_provider(&self, idx: usize) -> DynProvider {
         self.owners[idx].clone()
+    }
+
+    /// The address of one of the seven anvil owner accounts.
+    pub fn owner_address(&self, idx: usize) -> AlloyAddress {
+        self.anvil.addresses()[idx]
     }
 
     /// Run `forge script Deploy.s.sol --broadcast` and parse the resulting
@@ -346,7 +364,7 @@ impl AnvilHarness {
             .env("OPERATOR_KEY", self.deployer_addr.to_string())
             .env(
                 "FUNDER_RESIDUAL_DESTINATION",
-                self.deployer_addr.to_string(),
+                self.residual_destination.to_string(),
             )
             // Stub-out unused chains so Config's eager env resolution doesn't
             // error.
@@ -448,12 +466,12 @@ pub fn build_cohort_tree(
 
 /// On-chain side: register the cohort with the deployed Registry contract.
 pub async fn publish_cohort_on_chain(
-    provider: &DynProvider,
+    harness: &AnvilHarness,
     registry_addr: AlloyAddress,
     cohort_root_fr: Fr,
     m_pubs: &[SecpPubkey],
 ) -> u64 {
-    let registry = IRegistry::new(registry_addr, provider);
+    let registry = IRegistry::new(registry_addr, &harness.provider);
 
     let root_u256 = fr_to_u256(cohort_root_fr);
     let size_u256 = U256::from(m_pubs.len() as u64);
@@ -465,6 +483,7 @@ pub async fn publish_cohort_on_chain(
         .get_receipt()
         .await
         .expect("publishCohort receipt");
+    harness.trace.record(Act::PublishCohort).await;
 
     registry
         .currentVersion()
@@ -549,7 +568,7 @@ pub fn build_funder_with_multisig(
         FUNDER_THRESHOLD,
         address_to_rdr(deployment.multisig),
         address_to_rdr(deployment.claim_contract),
-        address_to_rdr(harness.deployer_addr),
+        address_to_rdr(harness.residual_destination),
     )
     .expect("Funder::with_multisig")
 }
@@ -637,8 +656,16 @@ pub async fn publish_round(
     )
     .await;
     multisig_call_token_approve(harness, deployment, total).await;
+    harness.trace.record(Act::Fund).await;
 
     publish_round_via_multisig(harness, deployment, &header, &commitments).await;
+    harness
+        .trace
+        .record(Act::PublishRound {
+            header: &header,
+            commitments: &commitments,
+        })
+        .await;
 
     (header, commitments, funder_sig)
 }
@@ -1052,6 +1079,14 @@ pub struct ClaimBundle {
     pub m_pub: SecpPubkey,
     pub derived_pub: SecpPubkey,
     pub signature: EcdsaSignature,
+    /// The sealed voucher the relay opened to build this claim.
+    pub envelope: EncryptedVoucher,
+}
+
+/// The relay opened the voucher but could not build a claim from it.
+pub struct ProverRefusal {
+    pub envelope: EncryptedVoucher,
+    pub error: String,
 }
 
 /// Per-claim assembly through the production-shaped path:
@@ -1123,6 +1158,48 @@ pub fn build_claim_with_snapshots<P: ProofBackend>(
     funder_owners: &[RdrAddress],
     funder_threshold: usize,
 ) -> ClaimBundle {
+    match try_build_claim_with_snapshots(
+        backend,
+        card,
+        pre_key,
+        cohort_version,
+        snapshot_cohort,
+        cohort_position,
+        snapshot_pool,
+        pool_leaf_index,
+        header,
+        funder_sig,
+        signed_roster,
+        relay_secret,
+        relay_submitter,
+        funder_owners,
+        funder_threshold,
+    ) {
+        Ok(bundle) => bundle,
+        Err(refusal) => panic!("Relay::submit_voucher: {}", refusal.error),
+    }
+}
+
+/// `build_claim_with_snapshots`, returning the relay's refusal, with the voucher it
+/// opened, instead of panicking on it.
+#[allow(clippy::too_many_arguments)]
+pub fn try_build_claim_with_snapshots<P: ProofBackend>(
+    backend: &P,
+    card: &mut SoftwareSmartcard,
+    pre_key: Bytes32,
+    cohort_version: u64,
+    snapshot_cohort: SnapshotCohort,
+    cohort_position: u64,
+    snapshot_pool: SnapshotPool,
+    pool_leaf_index: u64,
+    header: &RoundHeader,
+    funder_sig: &[u8],
+    signed_roster: &RelayRoster,
+    relay_secret: &X25519StaticSecret,
+    relay_submitter: AlloyAddress,
+    funder_owners: &[RdrAddress],
+    funder_threshold: usize,
+) -> Result<ClaimBundle, ProverRefusal> {
     // 1. Companion: verify funder + roster sigs, drive card SIGN_VOUCHER,
     //    encrypt voucher to the relay.
     let card_ref = CardRefMut(card);
@@ -1179,9 +1256,16 @@ pub fn build_claim_with_snapshots<P: ProofBackend>(
         address_to_rdr(relay_submitter),
     );
 
-    let artifacts = relay
-        .submit_voucher(&env, header.token, cohort_version, cohort_position)
-        .expect("Relay::submit_voucher");
+    let artifacts =
+        match relay.submit_voucher(&env, header.token, cohort_version, cohort_position) {
+            Ok(artifacts) => artifacts,
+            Err(error) => {
+                return Err(ProverRefusal {
+                    envelope: env,
+                    error: error.to_string(),
+                });
+            }
+        };
 
     let claim_witness = artifacts.claim_witness;
     let pool_witness = artifacts.pool_witness;
@@ -1211,7 +1295,7 @@ pub fn build_claim_with_snapshots<P: ProofBackend>(
     let voucher = artifacts.voucher;
     let _ = pack_round_id; // keep import live
 
-    ClaimBundle {
+    Ok(ClaimBundle {
         claim_proof: artifacts.claim_proof,
         pool_proof: artifacts.pool_proof,
         claim_public_inputs,
@@ -1225,7 +1309,8 @@ pub fn build_claim_with_snapshots<P: ProofBackend>(
         m_pub: voucher.m,
         derived_pub: voucher.derived_pubkey,
         signature: voucher.signature,
-    }
+        envelope: env,
+    })
 }
 
 /// Helper: convert a 32-byte big-endian `claim_nullifier` from the voucher
@@ -1265,10 +1350,28 @@ pub async fn submit_claim_from_owner(
         .into_transaction_request()
         .with_from(from);
 
+    harness.trace.record(Act::Voucher(&bundle.envelope)).await;
     let nonce = p.get_transaction_count(from).await?;
     let chain_id = p.get_chain_id().await?;
     let gas_price = p.get_gas_price().await?;
-    let gas_limit = p.estimate_gas(tx_request.clone()).await?;
+    let gas_limit = match p.estimate_gas(tx_request.clone()).await {
+        Ok(gas) => gas,
+        Err(error) => {
+            let revert = trace::revert_name(
+                error.as_error_resp().and_then(|e| e.as_revert_data()),
+                &error.to_string(),
+            );
+            harness
+                .trace
+                .record(Act::Claim {
+                    bundle,
+                    from,
+                    refused: Some(&revert),
+                })
+                .await;
+            return Err(error.into());
+        }
+    };
     let tx_request = tx_request
         .with_nonce(nonce)
         .with_chain_id(chain_id)
@@ -1285,6 +1388,14 @@ pub async fn submit_claim_from_owner(
     let mut attempts = 0;
     loop {
         if let Some(r) = p.get_transaction_receipt(tx_hash).await? {
+            harness
+                .trace
+                .record(Act::Claim {
+                    bundle,
+                    from,
+                    refused: None,
+                })
+                .await;
             return Ok(r);
         }
         attempts += 1;

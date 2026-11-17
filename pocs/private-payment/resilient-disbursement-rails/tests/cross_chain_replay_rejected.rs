@@ -21,16 +21,16 @@
 
 mod common;
 
-use alloy::primitives::{
-    Bytes,
-    U256,
-};
+use alloy::primitives::U256;
 use ark_bn254::Fr;
 use common::*;
 use resilient_disbursement_rails::types::U256Be;
 use x25519_dalek::PublicKey as X25519PublicKey;
 
-use crate::common::proof_backend::TestBackend;
+use crate::common::{
+    proof_backend::TestBackend,
+    trace::TraceSetup,
+};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cross_chain_replay_rejected() {
@@ -43,9 +43,25 @@ async fn cross_chain_replay_rejected() {
     let cohort_size: u64 = 1;
     let (mut cards, m_pubs, pre_keys) = make_cohort(cohort_size as usize);
 
-    let (_reg, cohort_root_be, cohort_root_fr) = build_cohort_tree(&m_pubs);
-    publish_cohort_on_chain(&harness.provider, dep.registry, cohort_root_fr, &m_pubs)
+    let relay_seed = [0xb5u8; 32];
+    harness
+        .begin_trace(
+            &dep,
+            TraceSetup {
+                scenario: "disbursement_wrong_chain_refused",
+                title: "A claim naming another network is refused",
+                summary: "The funder puts 1 mUSDC into the shielded pool for a cohort of 1 smartcard. The relay alters Recipient 1's claim to name another network, the contract refuses it, and the 1 mUSDC stays in the pool.",
+                cohort: &m_pubs,
+                extras: &[],
+                relay_key: relay_seed,
+                simplifications: &["The run has one chain: the relay edits the chain id in the claim's public inputs instead of submitting a claim made for another chain."],
+                differs_under_mock: false,
+            },
+        )
         .await;
+
+    let (_reg, cohort_root_be, cohort_root_fr) = build_cohort_tree(&m_pubs);
+    publish_cohort_on_chain(&harness, dep.registry, cohort_root_fr, &m_pubs).await;
 
     let per_recipient = U256Be::from_u64(1_000_000);
     let close_time: u64 = 2_000_000_000;
@@ -67,7 +83,7 @@ async fn cross_chain_replay_rejected() {
     .await;
 
     let funder = build_funder_with_multisig(&dep, &harness);
-    let relay_secret = relay_secret_from_seed([0xb5u8; 32]);
+    let relay_secret = relay_secret_from_seed(relay_seed);
     let relay_pub = X25519PublicKey::from(&relay_secret);
     let signed_at_unix = harness_now_unix();
     let signed_roster = build_signed_relay_roster(&funder, &relay_pub, signed_at_unix);
@@ -78,7 +94,7 @@ async fn cross_chain_replay_rejected() {
         .unwrap()
         .address();
 
-    let bundle = build_claim_for_card(
+    let mut bundle = build_claim_for_card(
         &backend,
         &mut cards[0],
         pre_keys[0],
@@ -97,28 +113,12 @@ async fn cross_chain_replay_rejected() {
     );
 
     // Doctor the chain-id public inputs to a different chain id (31338).
-    let mut claim_pi = bundle.claim_public_inputs;
-    claim_pi[3] = U256::from(0u64); // CHAIN_ID_HI
-    claim_pi[4] = U256::from(31338u64); // CHAIN_ID_LO
+    bundle.claim_public_inputs[3] = U256::from(0u64); // CHAIN_ID_HI
+    bundle.claim_public_inputs[4] = U256::from(31338u64); // CHAIN_ID_LO
 
-    let owner = harness.owner_provider(0);
-    let cc = IClaimContract::new(dep.claim_contract, &owner);
-    let outcome = cc
-        .claim(
-            Bytes::from(bundle.claim_proof.clone()),
-            claim_pi,
-            Bytes::from(bundle.pool_proof.clone()),
-            bundle.pool_public_inputs,
-        )
-        .send()
-        .await;
-    match outcome {
-        Err(_) => { /* ok: alloy bubbled the revert */ }
-        Ok(tx) => {
-            let r = tx.get_receipt().await.unwrap();
-            assert!(!r.status(), "cross-chain replay must revert");
-        }
-    }
+    submit_claim_from_owner(&harness, &dep, &bundle, 0)
+        .await
+        .expect_err("a claim naming another chain is refused");
 
     // Funds didn't move.
     let bal = IShieldedPool::new(dep.pool, &harness.provider)
@@ -132,4 +132,5 @@ async fn cross_chain_replay_rejected() {
     );
 
     let _ = Fr::from(0u64);
+    harness.trace.finish().await;
 }

@@ -30,6 +30,11 @@ zeroize = "1"
 [dev-dependencies]
 tokio-test = "0.4"
 tempfile = "3.0"
+trace-recorder = { path = "../../../crates/trace-recorder" }
+
+[features]
+# Writes the traced e2e scenarios to `traces/<scenario>.jsonl`.
+trace = []
 
 # SimplePIR uses intentional wrapping u64 arithmetic (built for release); disable
 # overflow-checks for just that dependency so it works under the debug/test

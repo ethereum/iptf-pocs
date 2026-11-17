@@ -34,7 +34,37 @@ pub fn is_mock_mode() -> bool {
 /// monomorphizing the Relay generics across every test.
 pub enum TestBackend {
     Mock(MockProofBackend),
-    Real(BBProver),
+    Real(BBProver, ProverInputs),
+}
+
+/// The tracked `circuits/*/Prover.toml` files, which `BBProver` overwrites on every
+/// proof. Dropping this writes them back.
+pub struct ProverInputs(Vec<(PathBuf, String)>);
+
+impl ProverInputs {
+    fn snapshot(project_root: &std::path::Path) -> Self {
+        Self(
+            ["claim", "withdraw"]
+                .map(|circuit| {
+                    let path = project_root
+                        .join("circuits")
+                        .join(circuit)
+                        .join("Prover.toml");
+                    let text =
+                        std::fs::read_to_string(&path).expect("a tracked Prover.toml");
+                    (path, text)
+                })
+                .into(),
+        )
+    }
+}
+
+impl Drop for ProverInputs {
+    fn drop(&mut self) {
+        for (path, text) in &self.0 {
+            std::fs::write(path, text).expect("Prover.toml restores");
+        }
+    }
 }
 
 impl TestBackend {
@@ -43,7 +73,8 @@ impl TestBackend {
             Self::Mock(MockProofBackend)
         } else {
             let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            Self::Real(BBProver::new(project_root))
+            let inputs = ProverInputs::snapshot(&project_root);
+            Self::Real(BBProver::new(project_root), inputs)
         }
     }
 }
@@ -55,7 +86,7 @@ impl ProofBackend for TestBackend {
     ) -> Result<Vec<u8>, ProofError> {
         match self {
             Self::Mock(b) => b.generate_claim_proof(witness),
-            Self::Real(b) => b.generate_claim_proof(witness),
+            Self::Real(b, _) => b.generate_claim_proof(witness),
         }
     }
     fn generate_pool_withdraw_proof(
@@ -64,7 +95,7 @@ impl ProofBackend for TestBackend {
     ) -> Result<Vec<u8>, ProofError> {
         match self {
             Self::Mock(b) => b.generate_pool_withdraw_proof(witness),
-            Self::Real(b) => b.generate_pool_withdraw_proof(witness),
+            Self::Real(b, _) => b.generate_pool_withdraw_proof(witness),
         }
     }
 }

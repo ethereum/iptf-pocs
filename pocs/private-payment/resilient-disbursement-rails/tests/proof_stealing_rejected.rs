@@ -1,22 +1,26 @@
 //! Scenario 6: proof-stealing rejected.
 //!
-//! Cohort 1. Card claims via Relay A (owner 0). Capture the calldata
-//! (proof + public inputs). Replay the same calldata from Relay B's EOA
-//! (owner 1). The claim contract asserts `claimPublicInputs.relaySubmitter
-//! == msg.sender`; B's EOA differs from A's, so the contract reverts with
-//! `BadRelaySubmitter`. Funds go to relay A's claim, never to B's replay.
+//! Cohort 1. Relay A (owner 0) builds the card's claim. Relay B (owner 1)
+//! submits the same calldata (proof + public inputs) first. The claim
+//! contract asserts `claimPublicInputs.relaySubmitter == msg.sender`; B's
+//! EOA differs from A's, so the contract reverts with `BadRelaySubmitter`.
+//! Relay A then submits its own claim, and the funds go to the card's
+//! destination, never to B.
 
 mod common;
 
-use alloy::primitives::{
-    Bytes,
-    U256,
-};
+use alloy::primitives::U256;
 use common::*;
 use resilient_disbursement_rails::types::U256Be;
 use x25519_dalek::PublicKey as X25519PublicKey;
 
-use crate::common::proof_backend::TestBackend;
+use crate::common::{
+    proof_backend::TestBackend,
+    trace::{
+        Extra,
+        TraceSetup,
+    },
+};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn proof_stealing_rejected() {
@@ -29,9 +33,25 @@ async fn proof_stealing_rejected() {
     let cohort_size: u64 = 1;
     let (mut cards, m_pubs, pre_keys) = make_cohort(cohort_size as usize);
 
-    let (_reg, cohort_root_be, cohort_root_fr) = build_cohort_tree(&m_pubs);
-    publish_cohort_on_chain(&harness.provider, dep.registry, cohort_root_fr, &m_pubs)
+    let relay_seed = [0xe4u8; 32];
+    harness
+        .begin_trace(
+            &dep,
+            TraceSetup {
+                scenario: "disbursement_copied_claim_refused",
+                title: "Another relay cannot submit a copied claim",
+                summary: "The funder puts 1 mUSDC into the shielded pool for a cohort of 1 smartcard. A second relay that submits a copy of the relay's claim is refused, and then the relay's own submission pays 1 mUSDC to Recipient 1 at a one-time address.",
+                cohort: &m_pubs,
+                extras: &[Extra::SecondRelay { owner: 1 }],
+                relay_key: relay_seed,
+                simplifications: &[],
+                differs_under_mock: false,
+            },
+        )
         .await;
+
+    let (_reg, cohort_root_be, cohort_root_fr) = build_cohort_tree(&m_pubs);
+    publish_cohort_on_chain(&harness, dep.registry, cohort_root_fr, &m_pubs).await;
 
     let per_recipient = U256Be::from_u64(1_000_000);
     let close_time: u64 = 2_000_000_000;
@@ -53,7 +73,7 @@ async fn proof_stealing_rejected() {
     .await;
 
     let funder = build_funder_with_multisig(&dep, &harness);
-    let relay_secret = relay_secret_from_seed([0xe4u8; 32]);
+    let relay_secret = relay_secret_from_seed(relay_seed);
     let relay_pub = X25519PublicKey::from(&relay_secret);
     let signed_at_unix = harness_now_unix();
     let signed_roster = build_signed_relay_roster(&funder, &relay_pub, signed_at_unix);
@@ -84,33 +104,28 @@ async fn proof_stealing_rejected() {
 
     // Replay from relay B (owner 1) using the same bundle. The claim
     // contract asserts relaySubmitter == msg.sender; A != B, so revert.
-    let owner_b = harness.owner_provider(1);
-    let cc = IClaimContract::new(dep.claim_contract, &owner_b);
-    let outcome = cc
-        .claim(
-            Bytes::from(bundle.claim_proof.clone()),
-            bundle.claim_public_inputs,
-            Bytes::from(bundle.pool_proof.clone()),
-            bundle.pool_public_inputs,
-        )
-        .send()
-        .await;
-    match outcome {
-        Err(_) => { /* ok: alloy bubbled the revert */ }
-        Ok(tx) => {
-            let r = tx.get_receipt().await.unwrap();
-            assert!(!r.status(), "stolen proof must revert");
-        }
-    }
+    // Relay B submits relay A's claim from its own account.
+    submit_claim_from_owner(&harness, &dep, &bundle, 1)
+        .await
+        .expect_err("a claim bound to relay A is refused from relay B");
 
-    // Verify funds did not move: pool balance unchanged.
+    // Relay A's own submission goes through.
+    let receipt = submit_claim_from_owner(&harness, &dep, &bundle, 0)
+        .await
+        .expect("relay A's claim");
+    assert!(receipt.status());
+    let paid = IMockERC20::new(dep.mock_token, &harness.provider)
+        .balanceOf(bundle.destination)
+        .call()
+        .await
+        .unwrap();
+    assert_eq!(paid, u256_be_to_alloy(&per_recipient));
+
     let bal = IShieldedPool::new(dep.pool, &harness.provider)
         .balance(dep.claim_contract)
         .call()
         .await
         .unwrap();
-    assert_eq!(
-        bal,
-        u256_be_to_alloy(&per_recipient) * U256::from(cohort_size)
-    );
+    assert_eq!(bal, U256::ZERO);
+    harness.trace.finish().await;
 }

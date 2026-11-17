@@ -55,6 +55,11 @@ alloy = { version = "1", features = [
 [dev-dependencies]
 tokio-test = "0.4"
 tempfile = "3"
+trace-recorder = { path = "../../../crates/trace-recorder" }
+
+[features]
+# Records the traced scenarios as `traces/<scenario>.jsonl`.
+trace = []
 
 [[example]]
 name = "bench_proving"

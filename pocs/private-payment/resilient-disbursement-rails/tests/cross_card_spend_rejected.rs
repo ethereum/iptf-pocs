@@ -37,7 +37,14 @@ use resilient_disbursement_rails::{
 };
 use x25519_dalek::PublicKey as X25519PublicKey;
 
-use crate::common::proof_backend::TestBackend;
+use crate::common::{
+    proof_backend::TestBackend,
+    trace::{
+        Act,
+        Attempt,
+        TraceSetup,
+    },
+};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cross_card_spend_rejected() {
@@ -50,9 +57,25 @@ async fn cross_card_spend_rejected() {
     let cohort_size: u64 = 2;
     let (mut cards, m_pubs, pre_keys) = make_cohort(cohort_size as usize);
 
-    let (_reg, cohort_root_be, cohort_root_fr) = build_cohort_tree(&m_pubs);
-    publish_cohort_on_chain(&harness.provider, dep.registry, cohort_root_fr, &m_pubs)
+    let relay_seed = [0x07u8; 32];
+    harness
+        .begin_trace(
+            &dep,
+            TraceSetup {
+                scenario: "disbursement_cross_card_spend_refused",
+                title: "One card cannot spend another's entitlement",
+                summary: "The funder puts 2 mUSDC into the shielded pool for a cohort of 2 smartcards. The relay holds vouchers from both cards and tries to pay Recipient 1's claim from Recipient 2's entitlement; no valid proof exists, and the 2 mUSDC stays in the pool.",
+                cohort: &m_pubs,
+                extras: &[],
+                relay_key: relay_seed,
+                simplifications: &[],
+                differs_under_mock: true,
+            },
+        )
         .await;
+
+    let (_reg, cohort_root_be, cohort_root_fr) = build_cohort_tree(&m_pubs);
+    publish_cohort_on_chain(&harness, dep.registry, cohort_root_fr, &m_pubs).await;
 
     let per_recipient = U256Be::from_u64(1_000_000);
     let close_time: u64 = 2_000_000_000;
@@ -74,7 +97,7 @@ async fn cross_card_spend_rejected() {
     .await;
 
     let funder = build_funder_with_multisig(&dep, &harness);
-    let relay_secret = relay_secret_from_seed([0x07u8; 32]);
+    let relay_secret = relay_secret_from_seed(relay_seed);
     let relay_pub = X25519PublicKey::from(&relay_secret);
     let signed_at_unix = harness_now_unix();
     let signed_roster = build_signed_relay_roster(&funder, &relay_pub, signed_at_unix);
@@ -135,16 +158,25 @@ async fn cross_card_spend_rejected() {
     attacker_pool_witness.recipient = bundle_a.pool_witness.recipient;
 
     let attacker_proof_res = backend.generate_pool_withdraw_proof(&attacker_pool_witness);
+    harness.trace.record(Act::Voucher(&bundle_a.envelope)).await;
+    harness.trace.record(Act::Voucher(&bundle_b.envelope)).await;
 
     // In real mode this MUST fail proof generation: no M satisfies both
     // the commitment-at-index-1 constraint (forces M=M_B) and the
     // claim_nullifier constraint (forces M=M_A). bb returns
     // ProofError::Generation.
     if !use_mock {
-        assert!(
-            attacker_proof_res.is_err(),
-            "real-mode pool proof gen should fail for cross-card spend"
-        );
+        let error = attacker_proof_res
+            .expect_err("real-mode pool proof gen should fail for cross-card spend")
+            .to_string();
+        harness
+            .trace
+            .record(Act::ProverRefused {
+                envelope: &bundle_a.envelope,
+                error: &error,
+                attempt: Attempt::OtherCardsEntitlement(&bundle_b.envelope),
+            })
+            .await;
         // Funds didn't move; we never even reached chain.
         let bal = IShieldedPool::new(dep.pool, &harness.provider)
             .balance(dep.claim_contract)
@@ -155,6 +187,7 @@ async fn cross_card_spend_rejected() {
             bal,
             u256_be_to_alloy(&per_recipient) * U256::from(cohort_size)
         );
+        harness.trace.finish().await;
         return;
     }
 
@@ -164,4 +197,5 @@ async fn cross_card_spend_rejected() {
         "cross_card_spend_rejected: mock mode - constraint system is the \
          load-bearing check. Real mode proves the property end-to-end."
     );
+    harness.trace.finish().await;
 }

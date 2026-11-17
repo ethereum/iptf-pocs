@@ -23,7 +23,13 @@ use common::*;
 use resilient_disbursement_rails::types::U256Be;
 use x25519_dalek::PublicKey as X25519PublicKey;
 
-use crate::common::proof_backend::TestBackend;
+use crate::common::{
+    proof_backend::TestBackend,
+    trace::{
+        Act,
+        TraceSetup,
+    },
+};
 
 sol! {
     #[sol(rpc)]
@@ -43,9 +49,25 @@ async fn partial_claim_residual() {
     let cohort_size: u64 = 4;
     let (mut cards, m_pubs, pre_keys) = make_cohort(cohort_size as usize);
 
-    let (_reg, cohort_root_be, cohort_root_fr) = build_cohort_tree(&m_pubs);
-    publish_cohort_on_chain(&harness.provider, dep.registry, cohort_root_fr, &m_pubs)
+    let relay_seed = [0xb1u8; 32];
+    harness
+        .begin_trace(
+            &dep,
+            TraceSetup {
+                scenario: "disbursement_residual_recovery",
+                title: "Unclaimed money returns to the funder",
+                summary: "The funder puts 4 mUSDC into the shielded pool for a cohort of 4 smartcards, and 3 recipients claim 1 mUSDC each. An early recovery is refused; after the round closes and 30 days pass, the funder recovers the unclaimed 1 mUSDC once, and a second recovery is refused.",
+                cohort: &m_pubs,
+                extras: &[],
+                relay_key: relay_seed,
+                simplifications: &["The test moves the chain clock past the round's close time plus 30 days in one jump."],
+                differs_under_mock: false,
+            },
+        )
         .await;
+
+    let (_reg, cohort_root_be, cohort_root_fr) = build_cohort_tree(&m_pubs);
+    publish_cohort_on_chain(&harness, dep.registry, cohort_root_fr, &m_pubs).await;
 
     let per_recipient = U256Be::from_u64(1_000_000);
     // Close-time: 10 minutes from now so the round stays open during the
@@ -71,7 +93,7 @@ async fn partial_claim_residual() {
     .await;
 
     let funder = build_funder_with_multisig(&dep, &harness);
-    let relay_secret = relay_secret_from_seed([0xb1u8; 32]);
+    let relay_secret = relay_secret_from_seed(relay_seed);
     let relay_pub = X25519PublicKey::from(&relay_secret);
     let signed_at_unix = harness_now_unix();
     let signed_roster = build_signed_relay_roster(&funder, &relay_pub, signed_at_unix);
@@ -141,6 +163,7 @@ async fn partial_claim_residual() {
             "early residual recovery should revert (RoundOpen)"
         ),
     }
+    harness.trace.record(Act::Residual).await;
     let bal_unchanged = IShieldedPool::new(dep.pool, &harness.provider)
         .balance(dep.claim_contract)
         .call()
@@ -194,17 +217,15 @@ async fn partial_claim_residual() {
         .recover_residual(U256::from_be_slice(&round_id), &signer_providers)
         .await
         .expect("Funder::recover_residual");
+    harness.trace.record(Act::Residual).await;
 
-    // Funder residual destination = deployer EOA (configured in Deploy.s.sol).
+    // Funder residual destination = anvil account 7 (passed to Deploy.s.sol).
     let dest_balance = IMockERC20::new(dep.mock_token, &harness.provider)
-        .balanceOf(harness.deployer_addr)
+        .balanceOf(harness.residual_destination)
         .call()
         .await
         .unwrap();
-    assert!(
-        dest_balance >= u256_be_to_alloy(&per_recipient),
-        "residual destination did not receive at least one perRecipientAmount, got {dest_balance}"
-    );
+    assert_eq!(dest_balance, u256_be_to_alloy(&per_recipient));
 
     let bal_after = IShieldedPool::new(dep.pool, &harness.provider)
         .balance(dep.claim_contract)
@@ -229,4 +250,6 @@ async fn partial_claim_residual() {
         Err(_) => { /* expected */ }
         Ok(_) => panic!("second residual recovery should fail"),
     }
+    harness.trace.record(Act::Residual).await;
+    harness.trace.finish().await;
 }

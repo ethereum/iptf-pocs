@@ -56,6 +56,9 @@ alloy = { version = "1", features = [
 [features]
 default = ["test-mocks"]
 test-mocks = []
+# Records the anvil golden path as `traces/<scenario>.jsonl`.
+trace = []
 
 [dev-dependencies]
 tokio-test = "0.4"
+trace-recorder = { path = "../../../crates/trace-recorder" }

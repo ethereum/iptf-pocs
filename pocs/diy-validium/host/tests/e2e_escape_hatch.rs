@@ -5,11 +5,8 @@
 //!
 //! Uses mock proofs (MockRiscZeroVerifier) — escape hatch doesn't need ZK proofs.
 //!
-//! TODO: register escape addresses when front-running protection is tested e2e.
-//! The contract now requires msg.sender == escapeAddress[pubkey]. This test deploys
-//! with a pre-set root and funds the bridge directly (no deposits), so escape addresses
-//! are not populated. Adding raw storage writes via alloy would add complexity for
-//! little value — the Foundry tests provide full coverage of front-running protection.
+//! The bridge pays an escape only to `escapeAddress[pubkey]`, the account's depositor,
+//! so the deployer makes one deposit per account and then escapes both.
 //!
 //! ## Running
 //!
@@ -219,24 +216,47 @@ async fn e2e_escape_hatch() {
     eth_send(
         &provider,
         token_addr,
-        mintCall { to: deployer_addr, amount: U256::from(total_balance) }.abi_encode(),
-    ).await;
+        mintCall {
+            to: deployer_addr,
+            amount: U256::from(total_balance),
+        }
+        .abi_encode(),
+    )
+    .await;
     eth_send(
         &provider,
         token_addr,
-        approveCall { spender: bridge_addr, amount: U256::from(total_balance) }.abi_encode(),
-    ).await;
-    eth_send(
-        &provider,
-        bridge_addr,
-        depositCall {
+        approveCall {
+            spender: bridge_addr,
             amount: U256::from(total_balance),
-            pubkey: FixedBytes::from(alice_pubkey),
-            membershipSeal: Bytes::new(),
-        }.abi_encode(),
-    ).await;
+        }
+        .abi_encode(),
+    )
+    .await;
+    // One deposit per account, so each pubkey's escape address is the deployer.
+    for (pubkey, balance) in [(alice_pubkey, alice_balance), (bob_pubkey, bob_balance)] {
+        eth_send(
+            &provider,
+            bridge_addr,
+            depositCall {
+                amount: U256::from(balance),
+                pubkey: FixedBytes::from(pubkey),
+                membershipSeal: Bytes::new(),
+            }
+            .abi_encode(),
+        )
+        .await;
+    }
 
-    let resp = eth_call(&provider, token_addr, balanceOfCall { account: bridge_addr }.abi_encode()).await;
+    let resp = eth_call(
+        &provider,
+        token_addr,
+        balanceOfCall {
+            account: bridge_addr,
+        }
+        .abi_encode(),
+    )
+    .await;
     assert_eq!(U256::from_be_slice(&resp[..32]), U256::from(total_balance));
     println!("  Bridge funded: {total_balance} tokens");
 
@@ -262,7 +282,11 @@ async fn e2e_escape_hatch() {
     // === Alice escapes ===
     println!("\n=== Alice escape ===");
 
-    let alice_siblings: Vec<FixedBytes<32>> = alice_proof.path.iter().map(|s| FixedBytes::from(*s)).collect();
+    let alice_siblings: Vec<FixedBytes<32>> = alice_proof
+        .path
+        .iter()
+        .map(|s| FixedBytes::from(*s))
+        .collect();
     eth_send(
         &provider,
         bridge_addr,
@@ -272,21 +296,46 @@ async fn e2e_escape_hatch() {
             balance: alice_balance,
             salt: FixedBytes::from(alice_salt),
             merkleProof: alice_siblings,
-        }.abi_encode(),
-    ).await;
+        }
+        .abi_encode(),
+    )
+    .await;
 
-    let resp = eth_call(&provider, bridge_addr, claimedCall { leafIndex: U256::from(alice_leaf_index) }.abi_encode()).await;
+    let resp = eth_call(
+        &provider,
+        bridge_addr,
+        claimedCall {
+            leafIndex: U256::from(alice_leaf_index),
+        }
+        .abi_encode(),
+    )
+    .await;
     assert!(resp[31] != 0, "Alice leaf should be claimed");
 
-    let resp = eth_call(&provider, token_addr, balanceOfCall { account: deployer_addr }.abi_encode()).await;
+    let resp = eth_call(
+        &provider,
+        token_addr,
+        balanceOfCall {
+            account: deployer_addr,
+        }
+        .abi_encode(),
+    )
+    .await;
     let deployer_bal = U256::from_be_slice(&resp[..32]);
-    assert!(deployer_bal >= U256::from(alice_balance), "Should have received alice_balance");
+    assert!(
+        deployer_bal >= U256::from(alice_balance),
+        "Should have received alice_balance"
+    );
     println!("  Alice recovered {alice_balance} tokens");
 
     // === Bob escapes ===
     println!("\n=== Bob escape ===");
 
-    let bob_siblings: Vec<FixedBytes<32>> = bob_proof.path.iter().map(|s| FixedBytes::from(*s)).collect();
+    let bob_siblings: Vec<FixedBytes<32>> = bob_proof
+        .path
+        .iter()
+        .map(|s| FixedBytes::from(*s))
+        .collect();
     eth_send(
         &provider,
         bridge_addr,
@@ -296,17 +345,39 @@ async fn e2e_escape_hatch() {
             balance: bob_balance,
             salt: FixedBytes::from(bob_salt),
             merkleProof: bob_siblings,
-        }.abi_encode(),
-    ).await;
+        }
+        .abi_encode(),
+    )
+    .await;
 
-    let resp = eth_call(&provider, bridge_addr, claimedCall { leafIndex: U256::from(bob_leaf_index) }.abi_encode()).await;
+    let resp = eth_call(
+        &provider,
+        bridge_addr,
+        claimedCall {
+            leafIndex: U256::from(bob_leaf_index),
+        }
+        .abi_encode(),
+    )
+    .await;
     assert!(resp[31] != 0, "Bob leaf should be claimed");
     println!("  Bob recovered {bob_balance} tokens");
 
     // === Bridge drained ===
-    let resp = eth_call(&provider, token_addr, balanceOfCall { account: bridge_addr }.abi_encode()).await;
+    let resp = eth_call(
+        &provider,
+        token_addr,
+        balanceOfCall {
+            account: bridge_addr,
+        }
+        .abi_encode(),
+    )
+    .await;
     let final_bridge_bal = U256::from_be_slice(&resp[..32]);
-    assert_eq!(final_bridge_bal, U256::ZERO, "Bridge should be fully drained");
+    assert_eq!(
+        final_bridge_bal,
+        U256::ZERO,
+        "Bridge should be fully drained"
+    );
 
     println!("\n=== E2E Escape Hatch PASSED ===");
     println!("  [x] Bridge deployed with real Merkle root");
