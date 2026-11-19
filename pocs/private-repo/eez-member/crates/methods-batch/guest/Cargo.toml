@@ -1,0 +1,23 @@
+[package]
+name = "batch-guest"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std"] }
+zone-core = { path = "../../zone-core" }
+deploy = { path = "../../deploy" }
+borsh = { version = "1.5", default-features = false, features = ["derive"] }
+k256 = { version = "0.13.4", default-features = false, features = ["arithmetic", "schnorr", "ecdh"] }
+
+# The accelerated forks RISC Zero 3.1 patches in.
+[patch.crates-io]
+sha2 = { git = "https://github.com/risc0/RustCrypto-hashes", tag = "sha2-v0.10.9-risczero.0" }
+k256 = { git = "https://github.com/risc0/RustCrypto-elliptic-curves", tag = "k256/v0.13.4-risczero.1" }
+tiny-keccak = { git = "https://github.com/risc0/tiny-keccak", tag = "tiny-keccak/v2.0.2-risczero.0" }
+crypto-bigint = { git = "https://github.com/risc0/RustCrypto-crypto-bigint", tag = "v0.5.5-risczero.0" }
+
+[profile.release]
+lto = "thin"

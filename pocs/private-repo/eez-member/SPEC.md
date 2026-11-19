@@ -158,7 +158,7 @@ A name in code font is a parameter of [4.2](#42-parameters) or a field defined i
 - **Inclusion**: No party can settle a registry update or a match ahead of a due inbox entry. While batch data is available, a member can settle its legs through the inbox without the sequencer, and any party that holds the batch data can post a batch of due inbox entries.
 - **Root integrity**: No party can change the zone root that EEZ stores except by a batch proof that the proof adapter accepts.
 - **Rule containment**: A rule author cannot affect notes of an asset whose asset agent did not set the rule on. No external rule can cause a leg to break conservation, single spend, atomicity, spend authority or eligibility.
-- **Halt safety**: No party except two committee parties acting together can halt the zone, resume it or choose a proof adapter. Time the zone spends halted does not count toward any deadline or claim time. No party can replace the proof adapter before the adapter timelock ends.
+- **Halt safety**: No party except two committee parties acting together can halt the zone, resume it or choose a proof adapter. Time the zone spends halted does not count toward any deadline or claim time. No party can replace the proof adapter before the adapter timelock ends. An approval stays valid until the action counter moves, so one party can complete another party's earlier approval of a halt or an adapter choice. A halt completed this way lasts until two parties that hold the data resume the zone.
 
 ### 3.2 Privacy objectives
 
@@ -202,7 +202,7 @@ Against a public observer, a member's activity in a batch is hidden among the le
 | Funder | Deposits any amount of any token. Appends inbox entries at will, and pays `fee` for each. Filling the slots of each batch delays the due entries behind them. | Conservation, replay, inclusion |
 | Rule author | Writes arbitrary external rule programs. | Rule containment |
 | Curious asset agent | Reads the notes of its own asset. Tries to read notes of other assets and the cash terms of loan notes. | Asset separation |
-| One committee party | Holds two of the three seeds behind each member entry's day keys. Releases or withholds day key shares at will. Withholds its point lists or its signature, which blocks a new enrolment. | Scoped disclosure, halt safety |
+| One committee party | Holds two of the three seeds behind each member entry's day keys. Releases or withholds day key shares at will. Withholds its point lists or its signature, which blocks a new enrolment. Blocks an enrolment by sending seeds under the member's signature before the member does; the member then enrols again with new seeds. | Scoped disclosure, halt safety |
 
 ### 3.5 Outside the model
 
@@ -235,7 +235,9 @@ The following parties and assumptions are trusted. This document makes no claim 
 | Key derivation | HKDF-SHA256 ([RFC 5869](#71-normative)) with an empty salt and a 32-byte output. |
 | Encryption | ChaCha20-Poly1305 ([RFC 8439](#71-normative)). |
 | Pseudorandom function | HMAC-SHA256 ([RFC 2104](#71-normative)). |
-| Merkle node | `H("zone/node", left ‖ right)`. An empty leaf is 32 zero bytes. |
+| Merkle node | `H("zone/node", left ‖ right)`. |
+| Lean Merkle tree | A binary tree over a list of leaves, for the commitment tree, the history tree and `D`. Level 0 holds the leaves in order. Each level pairs its nodes from the left, and each pair's parent on the next level is its Merkle node. A last node with no pair moves to the next level unchanged. The root is the one node of the top level. An empty tree has the root `0^32`. A path holds one sibling for each level where the node on the path has a pair. The leaf's index and the leaf count fix those levels, so a path opens under a root with a leaf count. |
+| Sparse Merkle tree | A binary tree of depth 256 keyed by 32-byte values, for the nullifier tree, the registry, `rules_root` and `allow_root`. Bit 0 of a key is the most significant bit of its first byte, and it chooses the child of the root. A leaf with no value is `0^32`. |
 | Ethereum hash | Keccak-256, for the public inputs hash that EEZ computes. |
 | Proof system | Chosen by the deployment. It MUST be sound and zero-knowledge. The leg statement MUST be able to verify external rule proofs. The batch statement MUST be able to verify leg proofs. The proof adapter MUST be able to verify leg proofs. The size of each leg proof and each batch proof, and the gas to verify it, MUST NOT depend on its content. A vkey is 32 bytes. |
 
@@ -260,8 +262,6 @@ All arithmetic on amounts, rates, prices and times is over the integers.
 | `fee` | ETH paid with each inbox append. | Set by the deployment | High enough that filling every slot for the margin of `adapter_timelock` over its bound costs more than any party gains from it. |
 | `days` | Number of days under one day-key root. | 16384 | A power of two that covers the life of the zone. |
 | `d_0` | First day under each day-key root. | Set by the deployment | The UTC day the zone starts. |
-| Commitment tree depth | | 40 | Fixed. |
-| History tree depth | | 32 | Fixed. |
 | Nullifier tree depth | | 256 | Fixed. |
 | Registry tree depth | | 256 | Fixed. |
 
@@ -307,10 +307,10 @@ Integers are unsigned and big-endian unless stated. `u8`, `u16`, `u32`, `u64` an
 
 | Structure | Kind | Content |
 | --- | --- | --- |
-| Commitment tree | Append-only Merkle tree | Note commitments and deposit voucher leaves |
-| Nullifier tree | Sparse Merkle tree | Spent nullifiers |
+| Commitment tree | Lean Merkle tree | Note commitments and deposit voucher leaves |
+| Nullifier tree | Sparse Merkle tree | Spent nullifiers, each with the leaf `0^31 ‖ 01` |
 | Registry | Sparse Merkle tree | Asset entries under the asset identifier, and member entries under `H("zone/member", ak)` |
-| History tree | Append-only Merkle tree | One leaf for each batch |
+| History tree | Lean Merkle tree | One leaf for each batch |
 
 ```math
 \begin{aligned}
@@ -338,9 +338,9 @@ D &= \text{Merkle root of } \mathtt{dleaf}(d_0), \ldots, \mathtt{dleaf}(d_0 + \m
 \end{aligned}
 ```
 
-`r_x(d)` is a day key share. `D` is a tree of depth log2(`days`), with `dleaf(d)` at index `d − d_0`. The batch rejects a batch time outside days `d_0` to `d_0 + days − 1`.
+`r_x(d)` is a day key share. `D` is a lean Merkle tree of `days` leaves, with `dleaf(d)` at index `d − d_0`. Since `days` is a power of two, each path of `D` has log2(`days`) siblings. The batch rejects a batch time outside days `d_0` to `d_0 + days − 1`.
 
-Committee party `x` is 1 for the regulator, 2 for the members' nominee and 3 for the independent party. The member gives party `x` the two seeds other than `s_x`, with `ak`, `D` and `entity`, the LEI of the legal entity that holds `ak`. For each of its two seeds `y`, a party computes `points`, the `days` compressed points `r_y(d)·G` in day order, signs `H("zone/points", ak ‖ D ‖ u8(y) ‖ entity ‖ points)` with its committee key, and sends the list and its signature to the other two parties directly. A party verifies both other parties' signatures over its own `ak ‖ D ‖ entity`. It checks that, for each seed, the lists of its two holders are equal, and that `dpk(d)`, the sum of the three points of day `d`, gives `dleaf` values whose root is `D`. A party receives the points of a seed it lacks, and the points do not reveal the seed.
+Committee party `x` is 1 for the regulator, 2 for the members' nominee and 3 for the independent party. The member gives party `x` the two seeds other than `s_x`, with `ak`, `D`, `entity`, the LEI of the legal entity that holds `ak`, and its signature by `ak` over its Add member update below. A party MUST NOT keep seeds whose signature does not verify under `ak`, so only the holder of `ak` can start its enrolment. For each of its two seeds `y`, a party computes `points`, the `days` compressed points `r_y(d)·G` in day order, signs `H("zone/points", ak ‖ D ‖ u8(y) ‖ entity ‖ points)` with its committee key, and sends the list and its signature to the other two parties directly. A party verifies both other parties' signatures over its own `ak ‖ D ‖ entity`. It checks that, for each seed, the lists of its two holders are equal, and that `dpk(d)`, the sum of the three points of day `d`, gives `dleaf` values whose root is `D`. A party receives the points of a seed it lacks, and the points do not reveal the seed.
 
 Enrolment is registry update kind 3, Add member ([4.6](#46-registry)), with payload `ak ‖ D`, signed by `ak` and by two committee parties. A committee party MUST NOT sign an enrolment before the check above passed with signed lists from both other parties. It MUST check through its own customer checks that the member is the legal entity that `entity` names. A member colluding with one party cannot enrol a false `D`, because that party's list for a seed must equal the honest co-holder's list. The signature by `ak` stops a party from enrolling a key it does not hold. A member entry is never changed or removed.
 
@@ -376,7 +376,7 @@ A registry update is `u8(kind) ‖ key ‖ u64(version) ‖ payload ‖ sigs`. E
 | 2 Set rule | `asset` | `vkey ‖ u8(state)` | Asset agent | The key holds an asset entry of that `version`. `state` is 1 (on) or 2 (off). |
 | 3 Add member | `H("zone/member", ak)` for the `ak` in the payload | `ak ‖ D` | `ak`, then two committee parties | The key is empty, and `version` is 0. |
 
-Kinds 0 to 2 increment the asset entry's `version`. A member entry's leaf is `D`. A batch applies an update that the sequencer includes or that the inbox holds. An update takes effect for legs anchored at the leaf of the batch that applies it or later. A batch applies an update that fails a check as void.
+Kinds 0 to 2 increment the asset entry's `version`. A member entry's leaf is `D`. A batch applies an update that the sequencer includes or that the inbox holds. An update takes effect for legs anchored at the leaf of the batch that applies it or later. A batch applies an update that fails a check as void. An update that the sequencer includes, whose `kind` is not 0 to 3 or whose length is not the length its kind fixes, makes the batch invalid.
 
 Before an asset agent sets an owner's state for the first time, on or off, it MUST receive the owner address `ak ‖ nkh` ([4.7](#47-owners-notes-and-deposit-vouchers)), a signature by `ak` over `H("zone/listing", asset ‖ ak ‖ nkh)`, and `nk`. It MUST check that `H("zone/nk", nk) = nkh`. An owner leaf, once set, is never empty again, so the asset agent that set it holds that owner's `nk`.
 
@@ -430,7 +430,7 @@ Each condition is judged at the leg's anchor. A leg that breaks one of these rul
 4. **Conservation.** For each asset, the amount the leg consumes in notes and vouchers equals the amount it creates in notes and in its withdrawal record. An agent leg for an asset with no public token is exempt.
 5. **Withdrawal.** A withdrawal record is `token ‖ u128(amount) ‖ to`, 56 bytes, naming the public token of its asset, with an amount above zero. A leg with no withdrawal outputs `0^56`.
 6. **Signature.** The signer signs `H("zone/auth", match_id ‖ u8(index) ‖ anchor ‖ nullifiers ‖ commitments ‖ withdrawal)`.
-7. **Roots.** The leg proves its notes and vouchers against `cm_root` of its anchor, and its member entries, owners and rules against `registry_root` of its anchor.
+7. **Roots.** The leg proves its notes and vouchers against `cm_root` of its anchor with the leaf count `cm_end` of its anchor, and its member entries, owners and rules against `registry_root` of its anchor.
 
 An external rule proves a predicate over the 2601-byte public input `u8(index) ‖ u64(a_t) ‖ u64(a_z) ‖ withdrawal ‖` the leg plaintext of [4.9](#49-leg-ciphertexts). The leg verifies the rule's proof. An external rule can narrow a member leg and cannot widen it: each rule above still holds. A transfer binds nothing to the other leg of its match, so members that exchange value in one match use a rule that binds both legs.
 
@@ -507,10 +507,12 @@ Each draw leg opens all four owners to owner addresses. It checks that its own s
 
 The lender's leg consumes notes of `cash` of one owner and creates `principal` for `b_cash`. The borrower's leg consumes notes of `collateral` of one owner and creates the loan note: `c_amount` of `collateral`, with owner `H("zone/joint", o_b ‖ o_l ‖ H("zone/nk", salt))` and `data = match_id`. A draw leg consumes no joint note. It MAY create one change note of the asset it consumes for the owner of those notes.
 
-The loan's clock starts at `z_s`, the zone time of the batch that appends the loan note. The deadline is `z_s + tenor`, and the claim time is the deadline plus `grace`. A repay and a claim are each a one-leg `0xfd^32` operation with a fresh salt and a body of zero bytes. Each consumes exactly one joint note, the loan note. Each opens the loan note's `data` to the draw's salt and terms as private inputs, and recomputes the joint owner. Each proves `z_s` by opening the history leaf whose commitment range holds the loan note's position, under `prev_root` of its anchor leaf or as the anchor leaf itself.
+The loan's clock starts at `z_s`, the zone time of the batch that appends the loan note. The deadline is `z_s + tenor`, and the claim time is the deadline plus `grace`. A repay and a claim are each a one-leg `0xfd^32` operation with a fresh salt and a body of zero bytes. Each consumes exactly one joint note, the loan note. Each opens the loan note's `data` to the draw's salt and terms as private inputs, and recomputes the joint owner. Each proves `z_s` by opening the history leaf whose commitment range holds the loan note's position, under `prev_root` of its anchor leaf with the anchor number as the leaf count, or as the anchor leaf itself.
 
 - A repay is signed by the `ak` of `o_b`. It consumes the loan note and notes of `cash` of one owner, creates `repayment` for `l_cash` and `c_amount` of `collateral` for `o_b`, and MAY create one change note of `cash` for the owner of the `cash` notes it consumes. Its anchor MUST have `a_z ≤ z_s + tenor`.
 - A claim is signed by the `ak` of `o_l`. It consumes the loan note and nothing else, and creates `c_amount` of `collateral` for `o_l`. Its anchor MUST have `a_z ≥ z_s + tenor + grace`.
+
+If one `ak` holds both `o_b` and `o_l`, a close with `a_z ≤ z_s + tenor` is a repay, and any later close is a claim.
 
 A repay or a claim creates its output for an owner that is off. The output stays frozen until the owner is on again or the asset agent seizes it. Rule 1 of [4.8](#48-legs) holds for each repay and claim output, because the draw checked each owner's leaf and a leaf never becomes empty.
 
@@ -566,7 +568,7 @@ On the call, the policy contract checks that the sender is the zone proxy, store
 
 The proof adapter pins the batch program key, the leg program key and the three committee approval addresses, and calls a fixed verifier. It exposes its leg program key, its approval addresses and a leg-proof check, and the policy contract verifies inbox legs only through them. The committee chooses a new proof adapter, and the policy contract uses it after `adapter_timelock` of its current zone time.
 
-An approval is a call to the policy contract from one of the three approval addresses of the current proof adapter. It names an action (halt, resume or adapter choice), the action's parameters, the action counter and the current proof adapter. The policy contract counts a stored approval only while the proof adapter it names is current. It acts on the second approval of one action from a distinct address and increments the counter, so each approval acts once. A halt is valid only while the zone runs, and a resume only while it is halted. A new adapter choice replaces a pending one and restarts `adapter_timelock`.
+An approval is a call to the policy contract from one of the three approval addresses of the current proof adapter. It names an action (halt, resume or adapter choice), the action's parameters, the action counter and the current proof adapter. The policy contract counts a stored approval only while the proof adapter it names is current. It acts on the second approval of one action from a distinct address and increments the counter, so each approval acts once. Two approvals match only if their action, parameters, counter and adapter are equal. No party can withdraw a stored approval. A halt is valid only while the zone runs, and a resume only while it is halted. A new adapter choice replaces a pending one and restarts `adapter_timelock`.
 
 ### 4.15 Disclosure
 
@@ -628,7 +630,7 @@ The policy contract keeps its constructor inputs ([6.1](#61-deployment)), the `�
 | `checkProofSystemsAndGetVkeys` | EEZ, while a batch is posted | Returns the fixed nonzero constant of [4.14](#414-ethereum-binding) as the vkey. | The proof systems that the post selects for the zone's rollup are other than the current proof adapter alone. |
 | Withdrawal call | The zone proxy | Stores each record under the next record number and sets `applied` to `last`. | The sender is not the zone proxy. |
 | Pay | Any Ethereum address | Marks a stored record paid and transfers its amount of its token to its address. | The record is missing or paid, the transfer reverts or returns data other than empty or true, or a deposit or a payment is in progress. |
-| Approve | An approval address of the current proof adapter | Stores an approval of halt, resume or adapter choice, and acts on the second approval of one action from a distinct address ([4.14](#414-ethereum-binding)). | The call is not from an approval address of the current proof adapter, the approval names another proof adapter or counter, a halt comes while the zone is halted, or a resume while it runs. |
+| Approve | An approval address of the current proof adapter | Stores and emits an approval of halt, resume or adapter choice with its parameters, and acts on the second matching approval from a distinct address ([4.14](#414-ethereum-binding)). | The call is not from an approval address of the current proof adapter, the approval names another proof adapter or counter, a halt comes while the zone is halted, or a resume while it runs. |
 
 ### 5.5 Proof adapter
 
@@ -647,7 +649,7 @@ The transport of each message is a deployment choice of its sender and receiver 
 
 | Message | From | To | Content |
 | --- | --- | --- | --- |
-| Seeds | Member | Each committee party | The two seeds other than `s_x`, with `ak`, `D` and `entity` ([4.5](#45-member-entries-and-day-keys)). |
+| Seeds | Member | Each committee party | The two seeds other than `s_x`, with `ak`, `D`, `entity` and the signature by `ak` over the member's Add member update ([4.5](#45-member-entries-and-day-keys), [4.6](#46-registry)). |
 | Point list | Committee party | The other two committee parties | `ak`, `y` and `points` for one seed, with the party's signature ([4.5](#45-member-entries-and-day-keys)). |
 | Day public keys | Committee party | Each member and asset agent | `ak` and the `dpk(d)` list of a member entry ([4.5](#45-member-entries-and-day-keys)). |
 | Update signature | Committee party | The party that sends a registry update | A committee signature over the update ([4.6](#46-registry)). |
@@ -667,7 +669,7 @@ The transport of each message is a deployment choice of its sender and receiver 
 
 A member, an asset agent or a committee party rebuilds the zone state from Ethereum data and the batch data, and checks the result against the zone root that EEZ stores. The Ethereum data is the batch time and call in each post's input, the proof adapter current at each post, the halts, and the inbox entries that the policy contract emits. The rebuild recomputes `data_hash` of each history leaf from the batch data, so a copy that is altered or incomplete fails the check against the zone root.
 
-Each committee party MUST keep the batch data of each batch for at least `adapter_timelock` of zone time after its post. Each committee party MUST answer a batch data request within `cadence` of the request, or within `cadence` of the time the batch data reaches it when that time is later. No contract checks this bound. Each committee party MUST approve a halt ([4.14](#414-ethereum-binding)) when the batch data of a posted batch has not reached it, from the sequencer or from another committee party, within `skew` of the post. One committee party that holds the batch data and answers lets each member rebuild the state. Two committee parties that lack it halt the zone, with the limits that [3.5](#35-outside-the-model) states. A batch whose `data_hash` is the constant of [4.4](#44-state-and-zone-root) has no batch data to wait for.
+Each committee party MUST keep the batch data of each batch for at least `adapter_timelock` of zone time after its post. Each committee party MUST answer a batch data request within `cadence` of the request, or within `cadence` of the time the batch data reaches it when that time is later. No contract checks this bound. A committee party MUST approve a halt `u8(0) ‖ R` ([4.14](#414-ethereum-binding)) when the batch data of the post that commits `R` has not reached it, from the sequencer or from another committee party, within `skew` of the post. It MUST approve a resume with the same parameters once it has rebuilt every post before the halt. It sends either approval again while Ethereum shows none of its own at the current counter and adapter. It MUST NOT resume a halt with other parameters. One committee party that holds the batch data and answers lets each member rebuild the state. Two committee parties that lack it halt the zone, with the limits that [3.5](#35-outside-the-model) states. A batch whose `data_hash` is the constant of [4.4](#44-state-and-zone-root) has no batch data to wait for.
 
 ## 6. Phases
 
@@ -935,8 +937,8 @@ sequenceDiagram
 
 ### 6.10 Halt, resume and adapter change
 
-1. Two committee parties approve a halt. The policy contract rejects batches and keeps accepting appends. Zone time stops.
-2. Two committee parties approve a resume. The halt's length adds to `h`, and batches with `t` at or after the end of the halt continue ([4.14](#414-ethereum-binding)).
+1. Two committee parties approve a halt. A data halt names the root of the post whose data is missing ([5.6](#56-messages-between-parties)). The policy contract rejects batches and keeps accepting appends. Zone time stops.
+2. Two committee parties approve a resume. Any two parties that hold the data resume a data halt. The halt's length adds to `h`, and batches with `t` at or after the end of the halt continue ([4.14](#414-ethereum-binding)).
 3. Two committee parties approve an adapter choice. The policy contract uses the new proof adapter after `adapter_timelock` of zone time. A borrower settles its repay at least `settle` before then ([4.12](#412-time)).
 
 ```mermaid

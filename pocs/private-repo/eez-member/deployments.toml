@@ -1,0 +1,46 @@
+# Inputs of contracts/script/Deploy.s.sol, which deploys one zone at a time. The guests fix
+# each zone's policy address and parameters as constants (crates/deploy/src/lib.rs), so the
+# deployer and the parameters below must match them. The host gives the zone (`a` or `b`),
+# the EEZ to register with (zero for a new one), the program keys and the genesis root
+# through the environment.
+
+[31337]
+endpoint_url = "http://localhost:8545"
+
+[31337.bool]
+use_mock_verifier = "${USE_MOCK_VERIFIER}"
+
+[31337.string]
+zone = "${ZONE}"
+
+[31337.address]
+eez = "${EEZ}"
+# EEZ's recovery address: anvil account 9.
+recovery = "0xa0Ee7A142d267C1f36714E4a8F75612F20a79720"
+# Zone A's committee parties 1 to 3: anvil accounts 2 to 4.
+approvals_a = [
+    "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+    "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65",
+]
+# Zone B's committee parties 1 to 3: anvil accounts 12 to 14.
+approvals_b = [
+    "0xFABB0ac9d68B0B445fB7357272Ff202C5651694a",
+    "0x1CBd3b2770909D4e10f157cABC84C7264073C9Ec",
+    "0xdF3e18d64BC6A983f673Ab319CCaE4f1a57C7097",
+]
+
+[31337.bytes32]
+batch_key = "${BATCH_KEY}"
+leg_key = "${LEG_KEY}"
+genesis_root = "${GENESIS_ROOT}"
+
+[31337.uint]
+# SPEC 4.2 defaults, which both zones fix.
+cadence = 30
+skew = 300
+force_delay = 600
+slots = 32
+adapter_timelock = 172800
+# 0.01 ETH with each inbox append.
+fee = 10000000000000000

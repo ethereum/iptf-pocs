@@ -1,0 +1,30 @@
+[profile.default]
+src = "contracts/src"
+out = "contracts/out"
+test = "contracts/test"
+script = "contracts/script"
+cache_path = "contracts/cache"
+broadcast = "contracts/broadcast"
+libs = ["dependencies"]
+# EEZ at 143d87e pins solc 0.8.34 and needs via_ir with runs = 1 to fit EIP-170.
+solc_version = "0.8.34"
+via_ir = true
+optimizer = true
+optimizer_runs = 1
+gas_limit = 30000000
+fs_permissions = [{ access = "read-write", path = "./" }]
+
+# `forge script` simulates all of `run()` in one call frame, and EEZ alone is a large CREATE.
+# The default profile keeps the 30M limit so `forge test` stays honest about cost.
+[profile.deploy]
+gas_limit = 300000000
+
+[soldeer]
+remappings_generate = false
+remappings_location = "txt"
+
+[dependencies]
+forge-std = "1.14.0"
+eez-core-protocol = { version = "143d87e", git = "https://github.com/eez-association/eez-core-protocol.git", rev = "143d87e62cade98bfc122d612638dcaaf1c85633" }
+"@openzeppelin-contracts" = "5.2.0"
+risc0-ethereum = { version = "3.1.0", git = "https://github.com/risc0/risc0-ethereum.git", rev = "ff30da77ba4afdd496290ebebedb205348b15d83" }

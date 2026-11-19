@@ -1,0 +1,12 @@
+[package]
+name = "deploy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zone-core = { path = "../zone-core" }
+
+[dev-dependencies]
+alloy-primitives = { workspace = true, features = ["rlp"] }
+k256.workspace = true

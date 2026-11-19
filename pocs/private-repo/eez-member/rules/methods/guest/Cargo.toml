@@ -1,0 +1,14 @@
+[package]
+name = "rule-guests"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+zone-rule = { path = "../../../crates/zone-rule", features = ["guest"] }
+rule-swap = { path = "../../swap" }
+rule-window = { path = "../../window" }
+
+[profile.release]
+lto = "thin"

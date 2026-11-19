@@ -1,0 +1,12 @@
+[package]
+name = "zone-rule"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std"], optional = true }
+
+[features]
+# The rule guest's entry point. A host or the leg statement uses the views only.
+guest = ["dep:risc0-zkvm"]

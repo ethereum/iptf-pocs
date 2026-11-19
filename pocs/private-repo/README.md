@@ -18,7 +18,7 @@ What it doesn't show:
 
 | PoC | Description | Location |
 | --- | --- | --- |
-| **EEZ member** | Intraday credit lines between banks, in GBP and EUR settlement tokens against collateral notes. Each bank proves its own legs. The sequencer aggregates them into one proof per batch, which Ethereum verifies through the Ethereum Economic Zone (EEZ). | Planned |
+| **EEZ member** | Intraday credit lines between banks, in GBP and EUR settlement tokens against collateral notes. Each bank proves its own legs. The sequencer aggregates them into one proof per batch, which Ethereum verifies through the Ethereum Economic Zone (EEZ). | [eez-member](./eez-member/) |
 
 ## Requirements
 
@@ -26,7 +26,7 @@ See [REQUIREMENTS.md](./REQUIREMENTS.md) for the shared requirements.
 
 ## Specifications
 
-- `eez-member/SPEC.md`: EEZ member protocol design (planned)
+- [`eez-member/SPEC.md`](./eez-member/SPEC.md): EEZ member protocol design
 
 ## Cryptographic Assumptions
 

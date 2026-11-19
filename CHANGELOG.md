@@ -24,6 +24,15 @@ Use `[repo]` for repository-wide changes (CI, templates, docs).
 
 ## Unreleased
 
+### [private-repo]
+- **Added**: `eez-member` implementation of the SPEC, on RISC Zero 3.1 and anvil:
+  - the leg statement, a GBP-for-EUR swap rule and the batch statement as guests;
+  - the policy contract and the proof adapter, deployed with EEZ;
+  - every party with its own keys and a chainfold follower;
+  - a demo of every SPEC 6 phase.
+
+  The demo runs natively with mock seals, in dev mode with each guest's journal checked against the native output, or with real proofs and Groth16 batch seals verified on chain.
+
 ### [private-payment]
 - **Added**: shielded-pool-compliance trace `compliance_upgrade_refuses_old_transfer`: governance swaps in a policy that hard-blocks single payments over the threshold, and a payment the old policy let through is refused afterwards. The test builds the v2 circuits and verifiers from `circuits/upgrade/policy.nr` at run time.
 
@@ -40,7 +49,6 @@ Use `[repo]` for repository-wide changes (CI, templates, docs).
 - **Changed**: Noir libraries move to versions that compile on 1.0.0, which removed `u1`: `poseidon` v0.4.0, `binary_merkle_root` v0.0.2, `noir_bigcurve` v0.15.0, `bignum` v0.11.0 and `bb_proof_verification` v6.0.0. Hash outputs are unchanged: the committed Prover.toml files and the Rust and Solidity parity tests pass as before.
 - **Changed**: the proof fixtures, the shielded-pool-compliance traces and the shielded-notes cost tables are regenerated or re-measured. The custom-utxo CI workflow pins the new versions and the renamed `noir-x86_64-unknown-linux-gnu.tar.gz` asset. The template pins the same toolchain.
 - **Fixed**: the custom-utxo wallet passed the witness to `bb prove` without its `.gz` extension, so proving always failed. The tee_swap verifier script ran `nargo check`, which writes no artifact. The shielded-pool-compliance `RealVerifier.t.sol` fixture no longer matched its verifier.
-- privacy-l2 is unchanged. It is built with the Aztec toolchain and has no Solidity verifier.
 
 ### [private-bond]
 - **Fixed**: `custom-utxo`'s committed `Verifier.sol` took 5 public inputs while the circuit has 8, so no real proof could pass `transfer`, `burn` or `atomicSwap` (reported by @Himess in ethsystems/pocs#79). The verifier is regenerated, and all three functions send the 8 inputs in circuit order, with positions named by a `BondPublicInputs` library. `burn` builds the maturity date and the redeem flag into the inputs it verifies, so the maturity gate checks the proven date and a transfer proof cannot redeem; its `isRedeem` parameter is removed. `transfer` takes the maturity date and, like `atomicSwap`, rejects a bond at or past it. `atomicSwap` rejects a leg whose redeem flag is 1, and checks and records both nullifiers of each leg.
