@@ -254,6 +254,8 @@ pub enum PoolCall<'a> {
     WithdrawBlocked(&'a ProvedBlockedWithdraw),
     Claim { caller: usize },
     BlockDestination(AlloyAddress),
+    /// Governance queues a new policy pair to take over at `activation`.
+    SetPolicy { activation: u64 },
 }
 
 /// The ids a gated operation's observations cite.
@@ -681,6 +683,36 @@ impl Session {
                     ],
                 ),
             ),
+            PoolCall::SetPolicy { activation } => (
+                "set-policy",
+                format!("Operator queues a new compliance policy for epoch {activation}"),
+                plain(
+                    "The operator schedules a stricter compliance policy".into(),
+                    "The new policy refuses any single payment over the limit, where the old one only flagged it. It takes over at a later epoch, so anyone can rebuild it from its published source and object before it applies.".into(),
+                    &[],
+                ),
+                vec![tx],
+                same_for_all(
+                    &[tx_id],
+                    [
+                        (
+                            Level::Visible,
+                            "setPolicy is sent by the pool owner in the clear.",
+                        ),
+                        (Level::NotApplicable, "A policy change moves no value."),
+                        (Level::NotApplicable, "A policy change moves no value."),
+                        (Level::NotApplicable, "A policy change moves no value."),
+                        (
+                            Level::NotApplicable,
+                            "There is no shielded activity to link.",
+                        ),
+                        (
+                            Level::Visible,
+                            "PolicyQueued names the new verifier, its source hash, where the source is published and the activation epoch.",
+                        ),
+                    ],
+                ),
+            ),
         };
 
         Step {
@@ -716,7 +748,9 @@ impl Session {
             PoolCall::WithdrawBlocked(p) => {
                 Some(self.proof(&p.proof, "withdraw_ungated", None))
             }
-            PoolCall::Claim { .. } | PoolCall::BlockDestination(_) => None,
+            PoolCall::Claim { .. }
+            | PoolCall::BlockDestination(_)
+            | PoolCall::SetPolicy { .. } => None,
         };
         let to = match call {
             PoolCall::Withdraw(proved) => Some(self.withdraw_recipient(&proved.proof)),
@@ -737,6 +771,13 @@ impl Session {
                 format!(
                     "Only the blocked-funds account may claim money the pool holds back, so the {}'s claim is refused.",
                     x.to_lowercase()
+                ),
+                &[],
+            ),
+            (PoolCall::Transfer(..), "WrongPolicySourceHash()") => plain(
+                "A payment built under the old policy is refused".into(),
+                format!(
+                    "{x}'s wallet still builds the payment under the policy that let it through before. The new policy is in force from this epoch, so the pool refuses the proof and no money moves. Under the new policy the wallet cannot build this payment at all, because it is over the new single-payment limit."
                 ),
                 &[],
             ),
@@ -1480,6 +1521,7 @@ fn method_and_actor(call: &PoolCall<'_>) -> (&'static str, &'static str) {
                 .id,
         ),
         PoolCall::BlockDestination(_) => ("setBlockedDestination", "operator"),
+        PoolCall::SetPolicy { .. } => ("setPolicy", "operator"),
     }
 }
 
@@ -1495,6 +1537,9 @@ fn revert_name(error: &alloy::contract::Error) -> String {
         }
         Some(E::InvalidProof(_)) => IShieldedPool::InvalidProof::SIGNATURE,
         Some(E::PayloadMismatch(_)) => IShieldedPool::PayloadMismatch::SIGNATURE,
+        Some(E::WrongPolicySourceHash(_)) => {
+            IShieldedPool::WrongPolicySourceHash::SIGNATURE
+        }
         None => return error.to_string(),
     };
     signature.into()
@@ -1583,6 +1628,27 @@ fn events(receipt: &TransactionReceipt) -> Vec<Event<'static>> {
                     vec![
                         ("destination", a(e.destination)),
                         ("blocked", e.blocked.to_string()),
+                    ],
+                )
+            } else if let Ok(e) = log.log_decode::<IShieldedPool::PolicyQueued>() {
+                let e = e.inner.data;
+                (
+                    "PolicyQueued",
+                    vec![
+                        ("verifier", a(e.verifier)),
+                        ("policySourceHash", b(e.policySourceHash)),
+                        ("activationEpoch", e.activationEpoch.to_string()),
+                        ("sourceUri", e.sourceUri),
+                        ("toolchainId", b(e.toolchainId)),
+                    ],
+                )
+            } else if let Ok(e) = log.log_decode::<IShieldedPool::PolicyActivated>() {
+                let e = e.inner.data;
+                (
+                    "PolicyActivated",
+                    vec![
+                        ("verifier", a(e.verifier)),
+                        ("policySourceHash", b(e.policySourceHash)),
                     ],
                 )
             } else if let Ok(e) =
@@ -1775,6 +1841,7 @@ fn header(
             ("withdraw-blocked", "Blocked-funds exit"),
             ("block-destination", "Block a destination"),
             ("claim-blocked", "Claim blocked funds"),
+            ("set-policy", "Change the compliance policy"),
         ]
         .map(|(id, label)| ActionDef {
             id: id.into(),

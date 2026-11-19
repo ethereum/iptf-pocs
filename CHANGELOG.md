@@ -24,6 +24,9 @@ Use `[repo]` for repository-wide changes (CI, templates, docs).
 
 ## Unreleased
 
+### [private-payment]
+- **Added**: shielded-pool-compliance trace `compliance_upgrade_refuses_old_transfer`: governance swaps in a policy that hard-blocks single payments over the threshold, and a payment the old policy let through is refused afterwards. The test builds the v2 circuits and verifiers from `circuits/upgrade/policy.nr` at run time.
+
 ### [repo]
 - **Added**: demo traces from real proofs for shielded-pool (3), shielded-pool-extension (5), resilient-disbursement-rails (8), resilient-private-identity (4), resilient-civic-participation (6), tee_swap (4) and diy-validium (7). Each test run re-checks its trace; `--features trace` re-records it.
 - **Fixed**: diy-validium's membership guest serialized its journal word by word, so it never matched the 64 bytes the bridge checks; `e2e_escape_hatch` deposited for one account only.

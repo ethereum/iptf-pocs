@@ -210,6 +210,13 @@ sol! {
         function withdrawBlocked(WithdrawBlockedParams calldata p) external;
         function claimBlocked(bytes32 nullifier) external;
         function setBlockedDestination(address destination, bool blocked) external;
+        function setPolicy(
+            address verifier,
+            bytes32 sourceHash,
+            uint256 activationEpoch,
+            string calldata sourceUri,
+            bytes32 toolchainId
+        ) external;
 
         function currentEpoch() external view returns (uint256);
         function commitmentRoot() external view returns (bytes32);
@@ -250,6 +257,10 @@ sol! {
         event BlockedFundsClaimed(bytes32 indexed nullifier, uint256 amount);
         event SizeFlag(bytes32 indexed velocityNullifier, uint8 op, uint256 amount);
         event DestinationBlocked(address indexed destination, bool blocked);
+        event PolicyQueued(
+            address verifier, bytes32 policySourceHash, uint256 activationEpoch, string sourceUri, bytes32 toolchainId
+        );
+        event PolicyActivated(address verifier, bytes32 policySourceHash);
 
         error BlockedDestination();
         error WrongEpoch();
@@ -258,6 +269,7 @@ sol! {
         error NotBlockedFundsAccount();
         error InvalidProof();
         error PayloadMismatch();
+        error WrongPolicySourceHash();
     }
 
     #[sol(rpc)]

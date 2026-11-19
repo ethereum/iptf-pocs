@@ -32,5 +32,5 @@ fn every_committed_trace_checks() {
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         checked += 1;
     }
-    assert_eq!(checked, 5, "the five recorded scenarios");
+    assert_eq!(checked, 6, "the six recorded scenarios");
 }

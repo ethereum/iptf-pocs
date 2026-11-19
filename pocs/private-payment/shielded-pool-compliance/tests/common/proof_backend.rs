@@ -48,7 +48,7 @@ fn mock_prover() -> TestProver {
     )
 }
 
-fn tool_path(var: &str, home_relative: &str) -> PathBuf {
+pub fn tool_path(var: &str, home_relative: &str) -> PathBuf {
     match std::env::var(var) {
         Ok(path) => PathBuf::from(path),
         Err(_) => PathBuf::from(std::env::var("HOME").expect("HOME")).join(home_relative),
