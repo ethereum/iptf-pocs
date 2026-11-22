@@ -1,4 +1,5 @@
-//! `sealring`'s suite v1 over secp256k1 (K256 KEM),
+//! The recipient payload's encryption (SPEC, Recipient Payload): `sealring`'s
+//! suite v1 over secp256k1 (K256 KEM), under the tag `shielded-notes-recipient-v1`.
 //!
 //! Callers pass already-serialized bytes, not one fixed note type, so the domain's
 //! note codec is a byte-copy passthrough.
@@ -81,7 +82,7 @@ mod tests {
         let secret = SecretKey::generate_from_rng(&mut rand::rng());
         let public = secret.public_key();
 
-        let plaintext = b"compliance note payload";
+        let plaintext = b"note payload";
         let ciphertext = encrypt(plaintext, &public, b"aad");
         let decrypted =
             decrypt(&ciphertext, &secret, b"aad").expect("valid ciphertext decrypts");

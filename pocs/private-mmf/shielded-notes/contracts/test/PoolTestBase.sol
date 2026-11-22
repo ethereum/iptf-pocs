@@ -24,9 +24,16 @@ abstract contract PoolTestBase is Test {
     uint256 internal constant EPOCH_SECONDS = 86400;
     uint256 internal constant S = 1e18;
 
+    /// @dev The registry's parameters: the deployment's attestation period and
+    ///      overlap, and a minimum batch of one, so a test can attest a single
+    ///      owner value (deployments use 16).
+    uint256 internal constant MAX_ATTESTATION_EPOCHS = 30;
+    uint256 internal constant OVERLAP_EPOCHS = 3;
+    uint256 internal constant MIN_BATCH = 1;
+
     // Grumpkin's generator, a valid register key.
-    uint256 internal constant GX = 1;
-    uint256 internal constant GY = 17631683881184975370165255887551781615748388533673675138860;
+    uint256 internal constant GX = GRUMPKIN_GX;
+    uint256 internal constant GY = GRUMPKIN_GY;
     bytes32 internal constant CLAIM_KEY_HASH = bytes32(uint256(0xc1a1));
 
     address internal timelock = address(0x71);
@@ -45,7 +52,8 @@ abstract contract PoolTestBase is Test {
         vm.warp(1000 * EPOCH_SECONDS);
 
         token = new MockFundToken("Mock Fund Shares", "mMMF", address(this), 1e15);
-        registry = new AttestationRegistry(EPOCH_SECONDS, 30, 3, 1, agent, timelock);
+        registry =
+            new AttestationRegistry(EPOCH_SECONDS, MAX_ATTESTATION_EPOCHS, OVERLAP_EPOCHS, MIN_BATCH, agent, timelock);
         verifier = new MockCompositeVerifier();
         pool = new ShieldedPool(_params());
 

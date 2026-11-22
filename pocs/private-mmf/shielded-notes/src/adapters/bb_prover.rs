@@ -115,7 +115,12 @@ const SRS_G2_POINT: &str = "0118c4d5b837bcc2bc89b5b398b5974e9f5944073b32078b7e23
     22febda3c0c0632a56475b4214e5615e11e6dd3f96e6cea2854a87d4dacc5e55\
     04fc6369f7110fe3d25156c1bb9a72859cf2a04641f99ba4ee413c80da6a5fe4";
 
+/// The CRS's G1 points to load: more than the largest circuit, the transfer,
+/// needs.
 const SRS_POINTS: u32 = 1 << 19;
+
+/// An uncompressed BN254 G1 point: two 32-byte coordinates.
+const G1_POINT_BYTES: u64 = 64;
 
 /// `bb`'s own CRS location, same `BB_CRS_PATH` override it honours.
 fn crs_g1_path() -> PathBuf {
@@ -175,7 +180,7 @@ fn read_g1(path: &Path, len: u64) -> std::io::Result<Vec<u8>> {
 
 fn init_srs(api: &mut BarretenbergApi<FfiBackend>) -> Result<(), ProverError> {
     let path = crs_g1_path();
-    let points = read_g1(&path, u64::from(SRS_POINTS) * 64).map_err(|e| {
+    let points = read_g1(&path, u64::from(SRS_POINTS) * G1_POINT_BYTES).map_err(|e| {
         backend_msg(format!(
             "cannot read {SRS_POINTS} points of the BN254 CRS from {}: {e}",
             path.display()
@@ -263,8 +268,8 @@ fn decode_bytecode(artifact_json: &[u8]) -> std::io::Result<Vec<u8>> {
     gunzip(&gzipped)
 }
 
-/// The one total decode from a backend-returned 32-byte slice to a canonical public
-/// input, the Rust twin of the contract's `requireCanonical`: a value at or above the
+/// Decodes a backend-returned 32-byte slice to a canonical public input, as the
+/// contract's `requireCanonical` checks it: a value at or above the
 /// BN254 modulus is rejected, never silently reduced.
 fn bytes32_from_backend(raw: &[u8]) -> std::io::Result<Bytes32> {
     let arr: [u8; 32] = raw.try_into().map_err(|_| {
@@ -599,7 +604,8 @@ fn note_value(n: &Note) -> Value {
 }
 
 fn feed_secret_value(s: &FeedSecret) -> Value {
-    table(vec![("lo", u128_value(s.lo)), ("hi", u128_value(s.hi))])
+    let (lo, hi) = s.limbs();
+    table(vec![("lo", u128_value(lo)), ("hi", u128_value(hi))])
 }
 
 fn deposit_table(w: &DepositWitness) -> Value {

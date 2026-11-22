@@ -77,7 +77,7 @@ Not protected against:
 - Investor caps rest on the transfer agent's attestations, not on a proof. Proving the investor count in zero knowledge is a possible extension.
 - The transfer agent is a single point of failure for liveness, and replacing it is an open process; see the spec's [Limitations](./shielded-notes/SPEC.md#limitations-and-shortcuts-poc-scope).
 - Stable-NAV funds only; floating NAV is out of scope.
-- Verifying the custody signature in-circuit costs about 42,500 gates, half of a deposit's circuit and a fifth of a transfer's; each operation costs about 3M gas, most of it proof verification. See the spec's [Measured Costs](./shielded-notes/SPEC.md#measured-costs).
+- Verifying the custody signature in-circuit costs about 42,500 gates, half of a deposit's circuit and a fifth of a transfer's; each operation costs 1.0M to 1.3M gas, most of it proof verification. See the spec's [Measured Costs](./shielded-notes/SPEC.md#measured-costs).
 - The implementation's limitations, including the one it keeps from the base pool's, are in [shielded-notes' README](./shielded-notes/README.md#limitations).
 
 ## References

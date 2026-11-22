@@ -163,21 +163,14 @@ async fn costs_per_operation() {
         .unwrap()
         .multiplier;
     let shares = (U256::from(50 * SHARE) * m).div_ceil(U256::from(shielded_notes::S));
-    h.token(AGENT)
-        .mint(h.account(AGENT), shares)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(h.token(AGENT).mint(h.account(AGENT), shares)).await;
     let view = agent_client.view().await.unwrap();
     let env = agent_client.env().await.unwrap();
     agent.read_feed(&view).unwrap();
     let agent_address = to_address(h.account(AGENT));
     let (w, payload) = agent
         .wallet
-        .deposit(&agent.signer, &view, &env, 50 * SHARE, agent_address)
+        .deposit(agent.signer(), &view, &env, 50 * SHARE, agent_address)
         .unwrap();
     let proved = prove_three_times(ProofRequest::Deposit(Box::new(w.clone())));
     let verify = composite
@@ -221,7 +214,7 @@ async fn costs_per_operation() {
     let own = |units| Output {
         owner: alice.owner(),
         units,
-        opening: LockOpening::NONE,
+        lock_terms: LockOpening::NONE,
         vpk: alice.vpk(),
     };
     let two = alice
@@ -267,14 +260,7 @@ async fn costs_per_operation() {
     alice.wallet.scan(&view);
     let note = alice.wallet.spendable(env.epoch)[0];
     let recipient: AlloyAddress = h.account(HOLDER);
-    h.token(AGENT)
-        .setAllowlisted(recipient, true)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(h.token(AGENT).setAllowlisted(recipient, true)).await;
     let w = alice
         .wallet
         .withdraw(&alice.signer, &view, &env, &note, to_address(recipient))
@@ -310,6 +296,7 @@ async fn costs_per_operation() {
     let checkpoint = chain::checkpoint(
         &h.provider(AGENT),
         &h.deployment,
+        env.epoch,
         agent.register_hash(env.epoch),
         agent.total_units(),
     )

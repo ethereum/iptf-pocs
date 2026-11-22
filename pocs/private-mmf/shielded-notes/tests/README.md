@@ -11,11 +11,11 @@ How to run them is in the [README](../README.md#test).
 
 Each flow in `flows.rs`, drawn as the calls each actor makes. Who holds what, and what the chain sees:
 - **Investors:** each one's custody signer holds `sk`; its wallet holds `pk`, `nk` and `vk`.
-- **Transfer agent:** its own owner keys (it holds notes too, for issuance and redemption), the claim key, the register key, and each investor's `pk`, `nk` and `vpk`.
+- **Transfer agent:** its own owner keys (it holds notes too, for issuance and redemption), the claim key, the register key, and each investor's and padding value's `pk`, `nk` and `vpk`.
 - **Relayer:** nobody's keys. It submits what the owner of an operation proved and pays the gas. The SPEC has the agent relay; here it is a separate account.
 - **Chain:** commitments, nullifiers, attested owner values, encrypted payloads and feeds, and the units at the edges (deposits, withdrawals). Never who holds which note, nor a transfer's amount.
 
-In the harness, the agent's account is also the deployer, the issuer and governance. Every actor first reads the chain with `Client::view` and `Client::env`, left out below. Test helpers are in brackets. The harness runs every actor in one process, so `Investor::register_with` also makes the agent's two onboarding calls. The first diagram draws the setup in full; the others start from it in a note.
+In the harness, the agent's account is also the deployer, the issuer, governance and the guardian. Every actor first reads the chain with `Client::view` and `Client::env`, left out below. Test helpers are in brackets. The harness runs every actor in one process, so `Investor::register_with` also makes the agent's two onboarding calls. The first diagram draws the setup in full; the others start from it in a note.
 
 ### `subscription_transfer_yield_and_redemption`
 
@@ -31,9 +31,9 @@ sequenceDiagram
     Note over I,C: Setup
     A->>A: TransferAgent::new(): own owner keys, claim key, register key, salt key
     A->>C: deploy (DeployLocal.s.sol) with the claim key's hash and the register key [Harness::start]
-    I->>I: OwnerKeys::random().split(): sk to the signer, the rest to Wallet::new [Investor::new]
 
     Note over I,C: Seed [seed]: the onboarding below with no investors, a 1-share deposit from agent.seed_deposit,<br/>then agent.freeze_seed, proved and relayed like a transfer
+    I->>I: OwnerKeys::random().split(): sk to the signer, the rest to Wallet::new [Investor::new]
 
     Note over I,C: Onboarding [onboard_and_attest, Investor::register_with]
     loop each investor
@@ -51,7 +51,7 @@ sequenceDiagram
     A->>C: as issuer: token.setAllowlisted(agent, true), token.mint(agent, 600)
     A->>C: token.approve(pool, MAX)
     A->>A: agent.read_feed(&view)
-    A->>A: agent.wallet.deposit(&agent.signer, &view, &env, 600, agent) returns witness, payload
+    A->>A: agent.wallet.deposit(agent.signer(), &view, &env, 600, agent) returns witness, payload
     A->>A: client::prove_deposit(&prover, &witness, &payload) returns Submission
     A->>C: Client::submit: ShieldedPool.deposit(p), which calls token.safeTransferFrom(agent, pool, 600)
 
@@ -87,13 +87,13 @@ sequenceDiagram
     A->>A: agent.read_feed(&view), agent.redemptions(&view) returns Carol, 80
 
     Note over I,C: End of day
-    A->>A: agent.wallet.withdraw(&agent.signer, &view, &env, &note, agent) returns witness
+    A->>A: agent.wallet.withdraw(agent.signer(), &view, &env, &note, agent) returns witness
     A->>A: client::prove_withdraw(&prover, &witness) returns Submission [relay_withdraw]
     A->>C: Client::submit: ShieldedPool.withdraw(p), which sends 80.8 shares to the agent
     A->>C: as issuer: token.burn(agent, 80.8), Carol's cash paid off-chain
     A->>A: agent.redemptions(&view) returns none
     A->>A: agent.reconcile(&view, chain::pool_totals(..)) [assert_register_reconciles]
-    A->>C: chain::checkpoint: ShieldedPool.checkpoint(agent.register_hash(epoch), agent.total_units())
+    A->>C: chain::checkpoint: ShieldedPool.checkpoint(epoch, agent.register_hash(epoch), agent.total_units())
 ```
 
 ### `busy_four_days_with_several_flows`
@@ -117,10 +117,11 @@ sequenceDiagram
     A->>R: Submission
     R->>C: Client::submit: ShieldedPool.transfer(p)
     A->>A: [close_the_day]: agent.read_feed, agent.positions, agent.reconcile, remainder 0
-    A->>C: chain::checkpoint: ShieldedPool.checkpoint(agent.register_hash(epoch), agent.total_units())
+    A->>C: chain::checkpoint: ShieldedPool.checkpoint(epoch, agent.register_hash(epoch), agent.total_units())
 
     Note over I,C: Day 2
-    A->>C: [advance_epochs], then as issuer [reinvest]: token.reinvest([pool], 37 basis points)
+    Note over I,C: [advance_epochs]: the harness moves the chain's clock
+    A->>C: as issuer [reinvest]: token.reinvest([pool], 37 basis points)
     A->>A: [onboard_and_attest] Bob's second owner value, in a batch of its own: the cap counts Bob once
     A->>C: chain::add_attestations: AttestationRegistry.addAttestations
     I->>I: alice.wallet.pay(&alice.signer, &view, &env, bob_b.owner(), bob_b.vpk(), 33.333333), client::prove_transfer
@@ -135,8 +136,9 @@ sequenceDiagram
     A->>C: ShieldedPool.checkpoint
 
     Note over I,C: Day 3
-    A->>C: [advance_epochs], token.reinvest([pool], 37 basis points)
-    A->>A: agent.claim(&view, &env, bob_b's note, ClaimAction::Freeze), client::prove_transfer
+    Note over I,C: [advance_epochs]: the harness moves the chain's clock
+    A->>C: token.reinvest([pool], 37 basis points)
+    A->>A: agent.read_feed(&view), agent.claim(&view, &env, bob_b's note, ClaimAction::Freeze), client::prove_transfer
     A->>R: Submission
     R->>C: Client::submit: ShieldedPool.transfer(p)
     I->>I: bob_a.wallet.pay(&bob_a.signer, &view, &env, agent.owner(), agent.wallet.vpk(), 50), client::prove_transfer
@@ -147,8 +149,9 @@ sequenceDiagram
     A->>C: ShieldedPool.checkpoint
 
     Note over I,C: Day 4
-    A->>C: [advance_epochs], token.reinvest([pool], 37 basis points)
-    A->>A: agent.wallet.withdraw(&agent.signer, &view, &env, &redemption_note, agent), client::prove_withdraw
+    Note over I,C: [advance_epochs]: the harness moves the chain's clock
+    A->>C: token.reinvest([pool], 37 basis points)
+    A->>A: agent.wallet.withdraw(agent.signer(), &view, &env, &redemption_note, agent), client::prove_withdraw
     A->>C: Client::submit: ShieldedPool.withdraw(p), which pays floor(50 * m / S) to the agent
     A->>C: as issuer: token.burn(agent, paid), Bob's cash paid off-chain
     A->>C: as issuer: token.setAllowlisted(bob_public, true)
@@ -156,7 +159,7 @@ sequenceDiagram
     I->>I: bob_a.wallet.withdraw(&bob_a.signer, &view, &env, &note, bob_public), client::prove_withdraw
     I->>R: Submission
     R->>C: Client::submit: ShieldedPool.withdraw(p), which pays floor(150 * m / S) to bob_public
-    A->>A: agent.claim(&view, &env, the frozen note, ClaimAction::Release), client::prove_transfer
+    A->>A: agent.read_feed(&view), agent.claim(&view, &env, the frozen note, ClaimAction::Release), client::prove_transfer
     A->>R: Submission
     R->>C: Client::submit: ShieldedPool.transfer(p)
     A->>A: [close_the_day]
@@ -181,7 +184,7 @@ sequenceDiagram
     Note over I,C: Setup as in the subscription flow: Alice and Bob onboarded, a 100-share deposit handed out to Alice
 
     Note over I,C: A race
-    A->>A: agent.claim(&view, &env, alice_note, ClaimAction::Freeze) returns late
+    A->>A: agent.read_feed(&view), agent.claim(&view, &env, alice_note, ClaimAction::Freeze) returns late
     I->>I: alice.wallet.pay(&alice.signer, &view, &env, agent.owner(), agent.wallet.vpk(), 10), client::prove_transfer
     I->>R: Submission
     R->>C: Client::submit: ShieldedPool.transfer(p), Alice redeems first
@@ -191,20 +194,20 @@ sequenceDiagram
     A->>A: agent.read_feed drops the lost claim, agent.redemptions(&view) returns Alice, 10
 
     Note over I,C: Freeze
-    A->>A: agent.claim(&view, &env, alice_note, ClaimAction::Freeze), client::prove_transfer
+    A->>A: agent.read_feed(&view), agent.claim(&view, &env, alice_note, ClaimAction::Freeze), client::prove_transfer
     A->>R: Submission
     R->>C: Client::submit: ShieldedPool.transfer(p)
     I->>I: alice.wallet.scan: balance 0, and alice.wallet.pay returns InsufficientUnits
     I->>I: with real proofs: alice.wallet.transfer of the frozen note, then client::prove_transfer fails, note is locked
 
     Note over I,C: Release
-    A->>A: agent.claim(&view, &env, frozen, ClaimAction::Release), client::prove_transfer
+    A->>A: agent.read_feed(&view), agent.claim(&view, &env, frozen, ClaimAction::Release), client::prove_transfer
     A->>R: Submission
     R->>C: Client::submit: ShieldedPool.transfer(p)
     I->>I: alice.wallet.scan: balance 90
 
     Note over I,C: Seize
-    A->>A: agent.claim(&view, &env, released, ClaimAction::Seize to agent.owner()), client::prove_transfer
+    A->>A: agent.read_feed(&view), agent.claim(&view, &env, released, ClaimAction::Seize to agent.owner()), client::prove_transfer
     A->>R: Submission
     R->>C: Client::submit: ShieldedPool.transfer(p)
     A->>A: agent.positions: the agent holds 101, agent.redemptions(&view) returns Alice, 10 only
@@ -287,7 +290,7 @@ sequenceDiagram
 
     Note over I,C: Setup as in the subscription flow, but with Harness::start_with(&agent, false):<br/>the pool is not exempt from the issuer's powers. Alice onboarded, 100 handed out to her
 
-    A->>C: chain::checkpoint: ShieldedPool.checkpoint(0, units), which records m
+    A->>C: chain::checkpoint: ShieldedPool.checkpoint(epoch, 0, units), which records m
     A->>A: agent.unexplained_outflows(&view) returns none
     A->>C: as issuer: token.reinvest([pool], 100 basis points)
     A->>C: as issuer: token.forceTransfer(pool, issuer, half a percent of B)
@@ -329,14 +332,15 @@ sequenceDiagram
     R->>C: Client::submit: ShieldedPool.transfer(p), twice
     I->>I: bob.wallet.scan: balance 0, held from the start
     A->>A: agent.read_feed: the hold, from the feed
-    A->>C: [advance_epochs] 2
+    Note over I,C: [advance_epochs] 2
     I->>I: bob.wallet.pay(&bob.signer, &view, &env, alice.owner(), alice.vpk(), 10), client::prove_transfer
     I->>R: Submission
     R->>C: Client::submit: ShieldedPool.transfer(p)
 
     Note over I,C: An epoch boundary
     I->>I: alice.wallet.prepare_transfer(5 to Bob, 95 to Alice), alice.signer.sign_plan, pending.finish returns stale
-    A->>C: [advance_epochs] 1
+    Note over I,C: [advance_epochs] 1
+    I->>I: client::prove_transfer(stale) [relay_transfer]
     I->>R: stale's Submission
     R->>C: Client::submit: ShieldedPool.transfer(p) reverts, WrongEpoch
     I->>I: pending.finish(signature, &view, &env) for the new epoch, client::prove_transfer
@@ -354,15 +358,15 @@ sequenceDiagram
     R->>C: Client::submit: ShieldedPool.withdraw(p)
 
     Note over I,C: Lapses
-    A->>C: [advance_epochs] 30: every attestation lapses
+    Note over I,C: [advance_epochs] 30: every attestation lapses
     I->>I: bob.wallet.pay returns NotAttested
     A->>A: agent.stop_renewing(bob.owner()): the agent revokes Bob
     A->>A: [onboard_and_attest] with no investors: the agent renews everything else it attests
     A->>C: chain::add_attestations: AttestationRegistry.addAttestations
-    A->>A: agent.claim(&view, &env, Bob's note, ClaimAction::Freeze), client::prove_transfer
+    A->>A: agent.read_feed(&view), agent.claim(&view, &env, Bob's note, ClaimAction::Freeze), client::prove_transfer
     A->>R: Submission
     R->>C: Client::submit: ShieldedPool.transfer(p)
-    A->>A: agent.claim(&view, &env, frozen, ClaimAction::Seize to agent.owner()), client::prove_transfer
+    A->>A: agent.read_feed(&view), agent.claim(&view, &env, frozen, ClaimAction::Seize to agent.owner()), client::prove_transfer
     A->>R: Submission
     R->>C: Client::submit: ShieldedPool.transfer(p)
     A->>A: agent.redemptions(&view) returns none, agent.positions, [assert_register_reconciles]
@@ -388,7 +392,7 @@ sequenceDiagram
     end
     Note over A: the agent does not read the feed in between
 
-    A->>C: [advance_epochs] 31: every attestation lapses
+    Note over I,C: [advance_epochs] 31: every attestation lapses
     I->>A: Carol's registration [Investor::register_with]: verify_investor, onboard
     A->>A: [holding_publicly], agent.check_cap(&view, &env, &[carol], &public) returns CapReached, cap 2
     A->>A: agent.positions: PADDING_ID holds 5

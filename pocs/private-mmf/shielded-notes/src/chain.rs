@@ -23,7 +23,6 @@ use alloy::{
     sol_types::SolEvent,
 };
 use ark_bn254::Fr;
-use num_bigint::BigUint;
 
 use crate::{
     domain::{
@@ -45,6 +44,8 @@ use crate::{
     },
 };
 
+// A hand-written subset of the pool's and the registry's ABI, with only what the
+// library calls and decodes: keep it in step with `contracts/src`.
 sol! {
     #[sol(rpc, all_derives)]
     interface IShieldedPool {
@@ -86,7 +87,7 @@ sol! {
         function deposit(DepositParams calldata p) external;
         function transfer(TransferParams calldata p) external;
         function withdraw(WithdrawParams calldata p) external;
-        function checkpoint(bytes32 registerHash, uint256 expectedUnits) external;
+        function checkpoint(uint256 epoch, bytes32 registerHash, uint256 expectedUnits) external;
         function clearHalt() external;
         function recordGrant(bytes32 scopeCommitment) external;
         function setRegisterKey(uint256 x, uint256 y, uint64 version) external;
@@ -121,6 +122,7 @@ sol! {
         error ZeroUnits();
         error EmptyPool();
         error ZeroAddress();
+        error RecipientIsPool();
         error MultiplierDecreased();
         error MultiplierNotRestored();
         error UnitsChanged();
@@ -163,16 +165,14 @@ sol! {
 
     /// The generated UltraHonk verifiers revert with one of these on a proof
     /// that does not verify, instead of returning false, so the pool's own
-    /// `InvalidProof` is not reached.
+    /// `InvalidProof` is not reached. These are the optimized verifiers'
+    /// selectors; `MODEXP_FAILED` is spelled as Barretenberg's `Errors.sol`
+    /// spells it, which its selector depends on.
     #[sol(all_derives)]
     interface IHonkVerifier {
         error ConsistencyCheckFailed();
         error GeminiChallengeInSubgroup();
-        error InvertOfZero();
-        error ModExpFailed();
-        error NotPowerOfTwo();
-        error PointAtInfinity();
-        error ProofLengthWrong();
+        error MODEXP_FAILED();
         error ProofLengthWrongWithLogN(uint256 logN, uint256 actualLength, uint256 expectedLength);
         error PublicInputsLengthWrong();
         error ShpleminiFailed();
@@ -199,6 +199,10 @@ pub const ATTESTATION_PART: usize = 16;
 
 /// EIP-7825's per-transaction gas cap.
 const MAX_TRANSACTION_GAS: u64 = 1 << 24;
+
+/// The margin over a gas estimate, in percent, for a cost that moves with the
+/// tree between estimate and inclusion.
+const GAS_MARGIN_PERCENT: u64 = 20;
 
 /// An attestation batch as the transfer agent builds it
 /// (`TransferAgent::attestation_batch`): owner values the cap check admitted,
@@ -397,7 +401,7 @@ pub struct AttestationRecord {
 pub struct SpendRecord {
     pub nullifiers: Vec<Fr>,
     /// The commitments the same transfer created; empty for a withdrawal.
-    pub outputs: Vec<Fr>,
+    pub output_commitments: Vec<Fr>,
     pub withdrawn_units: Option<u64>,
 }
 
@@ -491,7 +495,7 @@ impl ChainView {
                 }
                 view.spends.push(SpendRecord {
                     nullifiers,
-                    outputs,
+                    output_commitments: outputs,
                     withdrawn_units: None,
                 });
             } else if *topic == IShieldedPool::Withdraw::SIGNATURE_HASH {
@@ -505,7 +509,7 @@ impl ChainView {
                 ));
                 view.spends.push(SpendRecord {
                     nullifiers: vec![nullifier],
-                    outputs: vec![],
+                    output_commitments: vec![],
                     withdrawn_units: Some(e.units),
                 });
             } else if *topic == IShieldedPool::RegisterKeyRotated::SIGNATURE_HASH {
@@ -760,7 +764,8 @@ pub async fn add_attestations(
         let call = registry.addAttestations(part, batch.expires_at(), batch.generation());
         // A part's cost varies too much for `SUBMIT_GAS_LIMIT`: estimate it,
         // with a margin, within the per-transaction cap.
-        let gas = (call.estimate_gas().await? * 6 / 5).min(MAX_TRANSACTION_GAS);
+        let gas = (call.estimate_gas().await? * (100 + GAS_MARGIN_PERCENT) / 100)
+            .min(MAX_TRANSACTION_GAS);
         let call = call.gas(gas);
         call.call().await?;
         receipts.push(confirm(call.send().await?).await?);
@@ -770,14 +775,17 @@ pub async fn add_attestations(
 
 /// The daily checkpoint, with `U` as the agent's snapshot counted it: the pool
 /// refuses it (`UnitsChanged`) if a deposit or withdrawal landed in between.
+/// `epoch` is the one the register hash is salted for, which the pool requires
+/// to be the current one (`WrongEpoch`).
 pub async fn checkpoint(
     provider: &DynProvider,
     d: &Deployment,
+    epoch: u64,
     register_hash: B256,
     units: u128,
 ) -> Result<TransactionReceipt, ChainError> {
     let pool = IShieldedPool::new(d.pool, provider.clone());
-    let call = pool.checkpoint(register_hash, U256::from(units));
+    let call = pool.checkpoint(U256::from(epoch), register_hash, U256::from(units));
     let call = call.gas(SUBMIT_GAS_LIMIT);
     call.call().await?;
     confirm(call.send().await?).await
@@ -814,10 +822,6 @@ pub async fn halted(provider: &DynProvider, d: &Deployment) -> Result<bool, Chai
         .halted()
         .call()
         .await?)
-}
-
-pub fn big(u: U256) -> BigUint {
-    BigUint::from_bytes_be(&u.to_be_bytes::<32>())
 }
 
 #[cfg(test)]
@@ -895,9 +899,9 @@ mod tests {
         .encode_log_data()
     }
 
-    /// Council 2, C25: a withdrawal no longer explains every other transfer
-    /// out of the pool in its transaction. Each `Withdraw` pays exactly one
-    /// transfer, with its recipient and amount.
+    /// A withdrawal no longer explains every other transfer out of the pool in
+    /// its transaction. Each `Withdraw` pays exactly one transfer, with its
+    /// recipient and amount.
     #[tokio::test]
     async fn a_withdrawal_explains_only_its_own_transfer() {
         let d = deployment();
@@ -929,9 +933,9 @@ mod tests {
         assert_eq!(explained, [true, false, false, false]);
     }
 
-    /// Council 2, C35: an attestation of an owner value outside the field does
-    /// not stop the sync. Its leaf stays in the tree, which must match the
-    /// registry's, and it is reported.
+    /// An attestation of an owner value outside the field does not stop the
+    /// sync. Its leaf stays in the tree, which must match the registry's, and
+    /// it is reported.
     #[tokio::test]
     async fn an_unreadable_attestation_is_reported_not_fatal() {
         let d = deployment();
@@ -960,5 +964,42 @@ mod tests {
         assert_eq!(view.unreadable_attestations, [B256::repeat_byte(1)]);
         assert_eq!(view.attestation_records.len(), 1);
         assert_eq!(view.attestation_records[0].leaf_index, 1);
+    }
+
+    /// The binding decodes exactly the errors each generated verifier can
+    /// revert with. The verifiers revert from assembly with selector
+    /// constants and declare no Solidity errors, so a Barretenberg upgrade
+    /// that renames, adds or drops one shows only in those constants, which
+    /// this test compares with the binding.
+    #[test]
+    fn verifier_error_binding_matches_the_generated_verifiers() {
+        let ours: HashSet<[u8; 4]> = IHonkVerifier::IHonkVerifierErrors::SELECTORS
+            .iter()
+            .copied()
+            .collect();
+        for circuit in ["Deposit", "Transfer", "Withdraw"] {
+            let path = format!(
+                "{}/contracts/src/verifiers/{circuit}Verifier.sol",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let source = std::fs::read_to_string(&path).expect("read the verifier");
+            let theirs: HashSet<[u8; 4]> = source
+                .lines()
+                .filter_map(|line| {
+                    let (name, value) = line
+                        .trim()
+                        .strip_prefix("bytes4 internal constant ")?
+                        .split_once(" = 0x")?;
+                    name.ends_with("_SELECTOR")
+                        .then_some(value.strip_suffix(';')?)
+                })
+                .map(|hex| {
+                    let bytes = alloy::hex::decode(hex).expect("a hex selector");
+                    bytes.try_into().expect("four bytes")
+                })
+                .collect();
+            assert!(!theirs.is_empty(), "no selector constants in {path}");
+            assert_eq!(ours, theirs, "{circuit}Verifier's errors");
+        }
     }
 }

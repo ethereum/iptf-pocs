@@ -56,17 +56,20 @@ abstract contract DeployBase is Script, Config {
     ///      mock, or anything else, at a configured address reverts.
     function _checkedReusedVerifiers() internal returns (Verifiers memory r) {
         r.deposit = config.get("deposit_verifier_address").toAddress();
-        if (r.deposit != address(0)) _requireSameCode(r.deposit, address(new DepositHonkVerifier()));
+        if (r.deposit != address(0)) _requireSameCode(r.deposit, address(new DepositHonkVerifier()), "deposit");
 
         r.transfer = config.get("transfer_verifier_address").toAddress();
-        if (r.transfer != address(0)) _requireSameCode(r.transfer, address(new TransferHonkVerifier()));
+        if (r.transfer != address(0)) _requireSameCode(r.transfer, address(new TransferHonkVerifier()), "transfer");
 
         r.withdraw = config.get("withdraw_verifier_address").toAddress();
-        if (r.withdraw != address(0)) _requireSameCode(r.withdraw, address(new WithdrawHonkVerifier()));
+        if (r.withdraw != address(0)) _requireSameCode(r.withdraw, address(new WithdrawHonkVerifier()), "withdraw");
     }
 
-    function _requireSameCode(address reused, address fresh) internal view {
-        require(reused.codehash == fresh.codehash, "a reused verifier is not the generated one");
+    function _requireSameCode(address reused, address fresh, string memory circuit) internal view {
+        require(
+            reused.codehash == fresh.codehash,
+            string.concat("the reused ", circuit, " verifier is not the generated one")
+        );
     }
 
     /// @dev The generated verifiers, each reused if `reused` names one.

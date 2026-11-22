@@ -25,7 +25,7 @@ pub fn hash_merkle_node(l: Field, r: Field) -> Field {
 }
 
 // Width-5 sponge (rate 4, capacity 1), for inputs longer than one fixed-width
-// hash takes: the transaction plan and the register-feed ciphertext.
+// hash takes: the transaction plan.
 pub fn sponge<let N: u32>(msg: [Field; N]) -> Field {
     bn254::sponge(msg)
 }

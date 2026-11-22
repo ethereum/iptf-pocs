@@ -73,7 +73,8 @@ library PublicInputs {
 
     error NonCanonicalInput();
 
-    /// @notice `2^256 / p` is about 5.29, so a prover submitting `n + p` presents the
+    /// @notice Reverts unless every input is below the BN254 modulus.
+    ///         `2^256 / p` is about 5.29, so a prover submitting `n + p` presents the
     ///         same field element to the verifier and an unseen key to the
     ///         `nullifiers` mapping, which would let one note be spent twice.
     function requireCanonical(bytes32[] memory inputs) internal pure {

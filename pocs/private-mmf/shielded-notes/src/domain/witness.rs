@@ -1,6 +1,8 @@
 //! The three circuits' inputs: public inputs in each `main`'s order, and the
 //! private witnesses. `adapters::bb_prover` renders these as `Prover.toml`.
 
+use std::fmt;
+
 use ark_bn254::Fr;
 
 use crate::{
@@ -64,7 +66,37 @@ fn point(p: &Point) -> [Bytes32; 2] {
     [Bytes32::from(p.x), Bytes32::from(p.y)]
 }
 
-#[derive(Debug, Clone)]
+/// A witness prints its public inputs only: the rest is `nk`, the plan
+/// signature, the notes' openings and the feed's `r`.
+fn public_only(
+    f: &mut fmt::Formatter<'_>,
+    name: &str,
+    inputs: Vec<Bytes32>,
+) -> fmt::Result {
+    f.debug_struct(name)
+        .field("public_inputs", &inputs)
+        .finish_non_exhaustive()
+}
+
+impl fmt::Debug for DepositWitness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        public_only(f, "DepositWitness", self.public_inputs())
+    }
+}
+
+impl fmt::Debug for TransferWitness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        public_only(f, "TransferWitness", self.public_inputs())
+    }
+}
+
+impl fmt::Debug for WithdrawWitness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        public_only(f, "WithdrawWitness", self.public_inputs())
+    }
+}
+
+#[derive(Clone)]
 pub struct DepositWitness {
     // Public, in `DepositPublicInputs` order.
     pub commitment: Fr,
@@ -112,7 +144,7 @@ impl DepositWitness {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TransferWitness {
     // Public, in `TransferPublicInputs` order.
     pub nullifiers: [Fr; 2],
@@ -169,7 +201,7 @@ impl TransferWitness {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WithdrawWitness {
     // Public, in `WithdrawPublicInputs` order.
     pub nullifier: Fr,
@@ -214,9 +246,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::domain::keys::{
-        PlanSigner,
-        SpendKey,
+    use crate::domain::{
+        feed,
+        grumpkin::GENERATOR,
+        keys::SpendKey,
     };
 
     /// One library's layout constants in `contracts/src/PublicInputs.sol`, by
@@ -314,7 +347,7 @@ mod tests {
             expiry: 0,
             salt: Fr::from(0u64),
             attestation: attestation(),
-            feed_secret: FeedSecret::random(),
+            feed_secret: feed::derive(&GENERATOR).2,
         };
         assert_layout(
             "DepositPublicInputs",
@@ -374,7 +407,7 @@ mod tests {
             output_locks: [LockOpening::NONE; 2],
             input_attestation: attestation(),
             output_attestations: [attestation(), attestation()],
-            feed_secret: FeedSecret::random(),
+            feed_secret: feed::derive(&GENERATOR).2,
         };
         assert_layout(
             "TransferPublicInputs",
@@ -435,5 +468,36 @@ mod tests {
             ],
             &[],
         );
+    }
+
+    /// A witness prints its public inputs, and none of `nk`, the plan
+    /// signature or the spent note's opening.
+    #[test]
+    fn a_witness_prints_its_public_inputs_only() {
+        let withdraw = WithdrawWitness {
+            nullifier: marker(0),
+            token: Address::from([1; 20]),
+            units: 2,
+            recipient: Address::from([3; 20]),
+            commitment_root: marker(4),
+            attestation_root: marker(5),
+            min_accepted_generation: 6,
+            epoch: 7,
+            chain_id: 8,
+            pool: Address::from([9; 20]),
+            owner_key: SpendKey::random().public_key(),
+            nk: marker(90),
+            signature: [0x5a; 64],
+            expiry: 0,
+            input: InputWitness::padding(marker(91)),
+            attestation: attestation(),
+        };
+        let printed = format!("{withdraw:?}");
+        assert!(printed.contains(&b(marker(0)).to_string()));
+        assert!(printed.contains(&b(marker(5)).to_string()));
+        for secret in [marker(90), marker(91)] {
+            assert!(!printed.contains(&b(secret).to_string()));
+        }
+        assert!(!printed.contains("90, 90"), "the signature's bytes");
     }
 }

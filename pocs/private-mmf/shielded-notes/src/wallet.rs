@@ -11,14 +11,13 @@ use crate::{
         PoolEnv,
     },
     domain::{
+        custody::CustodySigner,
         feed::{
             self,
             FEED_FIELDS,
-            FeedSecret,
         },
         keys::{
             NullifierKey,
-            PlanSigner,
             PublicSpendKey,
             Registration,
             ViewingKey,
@@ -62,6 +61,9 @@ use crate::{
 
 const PAYLOAD_AAD: &[u8] = b"shielded-notes-payload";
 
+/// The lock terms that follow the note in a payload: three 32-byte words.
+const LOCK_TERMS_BYTES: usize = 3 * 32;
+
 fn aad(j: usize) -> Vec<u8> {
     let mut a = PAYLOAD_AAD.to_vec();
     a.push(j as u8);
@@ -70,17 +72,17 @@ fn aad(j: usize) -> Vec<u8> {
 
 /// The plaintext for output `j`: the note's five fields, then its lock opening,
 /// so the recipient can spend a note whose holding period has ended.
-fn plaintext(note: &Note, opening: &LockOpening) -> Vec<u8> {
+fn plaintext(note: &Note, lock_terms: &LockOpening) -> Vec<u8> {
     let mut p = note.encode();
-    p.extend(opening.fields().iter().flat_map(fr_to_be_bytes));
+    p.extend(lock_terms.fields().iter().flat_map(fr_to_be_bytes));
     p
 }
 
 /// Concatenates one ciphertext per output, each prefixed with its length.
 pub fn encrypt_payload(outputs: &[(Note, LockOpening, &ViewingPubkey)]) -> Vec<u8> {
     let mut out = Vec::new();
-    for (j, (note, opening, vpk)) in outputs.iter().enumerate() {
-        let ct = vpk.encrypt(&plaintext(note, opening), &aad(j));
+    for (j, (note, lock_terms, vpk)) in outputs.iter().enumerate() {
+        let ct = vpk.encrypt(&plaintext(note, lock_terms), &aad(j));
         out.extend((ct.len() as u32).to_be_bytes());
         out.extend(ct);
     }
@@ -107,7 +109,7 @@ pub fn decrypt_payload(
     j: usize,
 ) -> Option<(Note, LockOpening)> {
     let bytes = vk.decrypt(payload_element(payload, j)?, &aad(j)).ok()?;
-    if bytes.len() != NOTE_BYTES + 96 {
+    if bytes.len() != NOTE_BYTES + LOCK_TERMS_BYTES {
         return None;
     }
     let note = Note::decode(&bytes[..NOTE_BYTES]).ok()?;
@@ -117,8 +119,8 @@ pub fn decrypt_payload(
             .ok()?;
         Fr::try_from(Bytes32::from(w)).ok()
     };
-    let opening = LockOpening::from_fields([word(0)?, word(1)?, word(2)?])?;
-    Some((note, opening))
+    let lock_terms = LockOpening::from_fields([word(0)?, word(1)?, word(2)?])?;
+    Some((note, lock_terms))
 }
 
 // ========== Shared building blocks ==========
@@ -164,7 +166,7 @@ fn require_attestation(
 #[derive(Debug, Clone, Copy)]
 pub struct OwnedNote {
     pub note: Note,
-    pub opening: LockOpening,
+    pub lock_terms: LockOpening,
     pub commitment: Fr,
     pub leaf_index: usize,
     pub spent: bool,
@@ -183,7 +185,7 @@ impl OwnedNote {
             units: self.note.units,
             salt: self.note.salt,
             lock: self.note.lock,
-            lock_opening: self.opening,
+            lock_opening: self.lock_terms,
             path,
         })
     }
@@ -194,7 +196,7 @@ impl OwnedNote {
 pub struct Output {
     pub owner: Fr,
     pub units: u64,
-    pub opening: LockOpening,
+    pub lock_terms: LockOpening,
     pub vpk: ViewingPubkey,
 }
 
@@ -234,6 +236,18 @@ fn require_unexpired(plan: &Plan, env: &PoolEnv) -> Result<(), ActorError> {
             epoch: env.epoch,
         });
     }
+    Ok(())
+}
+
+/// The circuit accepts only a signature by the plan's signer over its digest,
+/// with a low `s`. Checked before any witness is built, so a bad signature
+/// fails here, not at proving.
+fn require_signature(
+    plan: &Plan,
+    signer: &PublicSpendKey,
+    signature: &[u8; 64],
+) -> Result<(), ActorError> {
+    signer.verify_digest(&fr_to_be_bytes(&plan.digest()), signature)?;
     Ok(())
 }
 
@@ -287,9 +301,9 @@ pub fn prepare_transfer(
         units: o.units,
         owner: o.owner,
         salt: random_fr(),
-        lock: o.opening.value(),
+        lock: o.lock_terms.value(),
     });
-    let output_locks = [spec.outputs[0].opening, spec.outputs[1].opening];
+    let output_locks = [spec.outputs[0].lock_terms, spec.outputs[1].lock_terms];
     let payload = encrypt_payload(&[
         (outputs[0], output_locks[0], &spec.outputs[0].vpk),
         (outputs[1], output_locks[1], &spec.outputs[1].vpk),
@@ -301,7 +315,7 @@ pub fn prepare_transfer(
         op: OP_TRANSFER,
         path: if spec.claim { PATH_CLAIM } else { PATH_OWNER },
         nullifiers,
-        outputs: [outputs[0].commitment(), outputs[1].commitment()],
+        output_commitments: [outputs[0].commitment(), outputs[1].commitment()],
         public_units: 0,
         recipient: Fr::from(0u64),
         expiry: env.expiry(),
@@ -321,6 +335,11 @@ pub fn prepare_transfer(
 }
 
 impl PendingTransfer {
+    /// The lock terms of the two outputs, whose hashes the notes carry.
+    pub fn output_locks(&self) -> &[LockOpening; 2] {
+        &self.output_locks
+    }
+
     /// Builds the witness from the chain as it is now, with the custody
     /// signer's signature over `plan`.
     pub fn finish(
@@ -330,6 +349,12 @@ impl PendingTransfer {
         env: &PoolEnv,
     ) -> Result<BuiltTransfer, ActorError> {
         require_unexpired(&self.plan, env)?;
+        let signer = if self.claim {
+            &self.claim_key
+        } else {
+            &self.owner_key
+        };
+        require_signature(&self.plan, signer, &signature)?;
         let owner_in = owner_value(&self.owner_key, &self.nk);
 
         let mut inputs: Vec<InputWitness> = self
@@ -355,8 +380,7 @@ impl PendingTransfer {
             });
         }
 
-        let feed_secret = FeedSecret::random();
-        let (feed_r, k) = feed::derive(&feed_secret, &env.register_key);
+        let (feed_r, k, feed_secret) = feed::derive(&env.register_key);
         let mut feed_ct = [Fr::from(0u64); 2 * FEED_FIELDS];
         for (j, out) in self.outputs.iter().enumerate() {
             feed_ct[FEED_FIELDS * j..FEED_FIELDS * (j + 1)].copy_from_slice(
@@ -366,7 +390,7 @@ impl PendingTransfer {
 
         let witness = TransferWitness {
             nullifiers: self.plan.nullifiers,
-            commitments_out: self.plan.outputs,
+            commitments_out: self.plan.output_commitments,
             commitment_root: view.commitments.root(),
             attestation_root: view.attestations.root(),
             min_accepted_generation: env.min_accepted_generation,
@@ -407,7 +431,7 @@ impl PendingTransfer {
 /// signer that answers at once.
 pub fn build_transfer(
     spec: TransferSpec,
-    signer: &dyn PlanSigner,
+    signer: &CustodySigner,
     view: &ChainView,
     env: &PoolEnv,
 ) -> Result<BuiltTransfer, ActorError> {
@@ -438,10 +462,10 @@ impl PendingDeposit {
         env: &PoolEnv,
     ) -> Result<(DepositWitness, Vec<u8>), ActorError> {
         require_unexpired(&self.plan, env)?;
+        require_signature(&self.plan, &self.owner_key, &signature)?;
         let attestation =
             require_attestation(view, env, owner_value(&self.owner_key, &self.nk))?;
-        let feed_secret = FeedSecret::random();
-        let (feed_r, k) = feed::derive(&feed_secret, &env.register_key);
+        let (feed_r, k, feed_secret) = feed::derive(&env.register_key);
         let feed_ct = feed::encrypt(k, &feed::fields(&self.note, &LockOpening::NONE), 0);
         let witness = DepositWitness {
             commitment: self.note.commitment(),
@@ -489,6 +513,7 @@ impl PendingWithdraw {
         env: &PoolEnv,
     ) -> Result<WithdrawWitness, ActorError> {
         require_unexpired(&self.plan, env)?;
+        require_signature(&self.plan, &self.owner_key, &signature)?;
         let attestation =
             require_attestation(view, env, owner_value(&self.owner_key, &self.nk))?;
         Ok(WithdrawWitness {
@@ -521,7 +546,7 @@ pub fn payload_commitment(payload: &[u8]) -> Fr {
 // ========== The wallet ==========
 
 /// Holds `pk`, `nk` and the viewing key, never `sk`: every plan goes to the
-/// custody signer, a `PlanSigner` the holder keeps apart (SPEC, Key Model).
+/// custody signer, a `CustodySigner` the holder keeps apart (SPEC, Key Model).
 #[derive(Debug)]
 pub struct Wallet {
     pub keys: WalletKeys,
@@ -547,7 +572,9 @@ impl Wallet {
     /// The registration the investor sends the transfer agent for this pool
     /// (SPEC, Onboarding, step 2), under the investor ID the agent assigned it,
     /// for its custody signer to sign. It carries `nk`'s hash; the wallet sends
-    /// `nk` itself to the agent alongside, and never to the signer.
+    /// `nk` itself to the agent alongside, and never to the signer. A wallet
+    /// serves one pool, since its owner value would be the same in any other
+    /// (SPEC, Key Model); the custody signer refuses its `nk` for a second pool.
     pub fn registration(&self, env: &PoolEnv, investor_id: &str) -> Registration {
         Registration {
             chain_id: env.chain_id,
@@ -567,7 +594,7 @@ impl Wallet {
             if self.notes.iter().any(|n| n.commitment == record.commitment) {
                 continue;
             }
-            let Some((note, opening)) =
+            let Some((note, lock_terms)) =
                 decrypt_payload(&self.keys.view, &record.payload, record.output)
             else {
                 continue;
@@ -575,7 +602,7 @@ impl Wallet {
             if note.owner == owner && note.commitment() == record.commitment {
                 self.notes.push(OwnedNote {
                     note,
-                    opening,
+                    lock_terms,
                     commitment: record.commitment,
                     leaf_index: record.leaf_index,
                     spent: false,
@@ -596,7 +623,8 @@ impl Wallet {
             .filter(|n| {
                 !n.spent
                     && n.note.units > 0
-                    && (n.note.lock == Fr::from(0u64) || epoch >= n.opening.release_after)
+                    && (n.note.lock == Fr::from(0u64)
+                        || epoch >= n.lock_terms.release_after)
             })
             .copied()
             .collect()
@@ -628,7 +656,7 @@ impl Wallet {
             op: OP_DEPOSIT,
             path: PATH_OWNER,
             nullifiers: [Fr::from(0u64); 2],
-            outputs: [note.commitment(), Fr::from(0u64)],
+            output_commitments: [note.commitment(), Fr::from(0u64)],
             public_units: units,
             recipient: Fr::from(funder),
             expiry: env.expiry(),
@@ -646,7 +674,7 @@ impl Wallet {
     /// A deposit, prepared, signed by `signer` and finished at once.
     pub fn deposit(
         &self,
-        signer: &dyn PlanSigner,
+        signer: &CustodySigner,
         view: &ChainView,
         env: &PoolEnv,
         units: u64,
@@ -661,7 +689,7 @@ impl Wallet {
     /// signed by `signer`.
     pub fn transfer(
         &self,
-        signer: &dyn PlanSigner,
+        signer: &CustodySigner,
         view: &ChainView,
         env: &PoolEnv,
         inputs: Vec<OwnedNote>,
@@ -707,7 +735,7 @@ impl Wallet {
     /// smallest single note that covers it, else the two largest.
     pub fn pay(
         &self,
-        signer: &dyn PlanSigner,
+        signer: &CustodySigner,
         view: &ChainView,
         env: &PoolEnv,
         to: Fr,
@@ -737,13 +765,13 @@ impl Wallet {
                 Output {
                     owner: to,
                     units,
-                    opening: LockOpening::NONE,
+                    lock_terms: LockOpening::NONE,
                     vpk: to_vpk,
                 },
                 Output {
                     owner: self.owner(),
                     units: total - units,
-                    opening: LockOpening::NONE,
+                    lock_terms: LockOpening::NONE,
                     vpk: self.vpk(),
                 },
             ],
@@ -751,13 +779,17 @@ impl Wallet {
     }
 
     /// Step one of withdrawing one whole note to a public address: the plan,
-    /// for the custody signer.
+    /// for the custody signer. The pool refuses itself as the recipient, so
+    /// that is refused here, before a signature and a proof are spent on it.
     pub fn prepare_withdraw(
         &self,
         env: &PoolEnv,
         owned: &OwnedNote,
         recipient: Address,
-    ) -> PendingWithdraw {
+    ) -> Result<PendingWithdraw, ActorError> {
+        if recipient == env.pool {
+            return Err(ActorError::RecipientIsPool);
+        }
         let plan = Plan {
             chain_id: env.chain_id,
             pool: env.pool,
@@ -767,31 +799,31 @@ impl Wallet {
                 note::nullifier(owned.commitment, &self.keys.nk),
                 Fr::from(0u64),
             ],
-            outputs: [Fr::from(0u64); 2],
+            output_commitments: [Fr::from(0u64); 2],
             public_units: owned.note.units,
             recipient: Fr::from(recipient),
             expiry: env.expiry(),
         };
-        PendingWithdraw {
+        Ok(PendingWithdraw {
             plan,
             owned: *owned,
             owner_key: self.keys.pk,
             nk: self.keys.nk,
             recipient,
-        }
+        })
     }
 
     /// Withdraws one whole note to a public address: prepared, signed by
     /// `signer` and finished at once.
     pub fn withdraw(
         &self,
-        signer: &dyn PlanSigner,
+        signer: &CustodySigner,
         view: &ChainView,
         env: &PoolEnv,
         owned: &OwnedNote,
         recipient: Address,
     ) -> Result<WithdrawWitness, ActorError> {
-        let pending = self.prepare_withdraw(env, owned, recipient);
+        let pending = self.prepare_withdraw(env, owned, recipient)?;
         let signature = signer.sign_plan(&pending.plan, &[])?;
         pending.finish(signature, view, env)
     }
@@ -800,14 +832,21 @@ impl Wallet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::keys::OwnerKeys;
+    use crate::{
+        domain::{
+            custody::CustodySigner,
+            feed::RegisterSecret,
+            keys::OwnerKeys,
+        },
+        error::CryptoError,
+    };
 
     fn env_at(epoch: u64) -> PoolEnv {
         PoolEnv {
             chain_id: 31337,
             pool: Address::from([1; 20]),
             token: Address::from([2; 20]),
-            register_key: FeedSecret::random().public_point(),
+            register_key: RegisterSecret::random().public_point(),
             claim_key_hash: Fr::from(0u64),
             min_accepted_generation: 0,
             epoch,
@@ -821,6 +860,7 @@ mod tests {
     #[test]
     fn a_plan_is_usable_until_its_midnight() {
         let (signer, keys) = OwnerKeys::random().split();
+        let signer = CustodySigner::owner(signer);
         let wallet = Wallet::new(keys);
         let signed_at = env_at(100);
         assert_eq!(signed_at.expiry(), 102 * crate::EPOCH_SECONDS);
@@ -834,6 +874,47 @@ mod tests {
             finish_at(102),
             Err(ActorError::PlanExpired { epoch: 102, .. })
         ));
+    }
+
+    /// The pool refuses a withdrawal to itself, so the wallet refuses one
+    /// before the signer approves it or a proof is made; and a signature that
+    /// is not the owner's fails before the chain is read.
+    #[test]
+    fn a_withdrawal_to_the_pool_or_with_a_bad_signature_is_refused_early() {
+        let (signer, keys) = OwnerKeys::random().split();
+        let signer = CustodySigner::owner(signer);
+        let wallet = Wallet::new(keys);
+        let env = env_at(100);
+        let owned = OwnedNote {
+            note: Note {
+                token: Fr::from(env.token),
+                units: 5,
+                owner: wallet.owner(),
+                salt: Fr::from(3u64),
+                lock: Fr::from(0u64),
+            },
+            lock_terms: LockOpening::NONE,
+            commitment: Fr::from(4u64),
+            leaf_index: 0,
+            spent: false,
+        };
+        assert!(matches!(
+            wallet.prepare_withdraw(&env, &owned, env.pool),
+            Err(ActorError::RecipientIsPool)
+        ));
+
+        let pending = wallet
+            .prepare_withdraw(&env, &owned, Address::from([3; 20]))
+            .unwrap();
+        let other = CustodySigner::owner(OwnerKeys::random().split().0);
+        let signature = other.sign_plan(&pending.plan, &[]).unwrap();
+        assert!(matches!(
+            pending
+                .clone()
+                .finish(signature, &ChainView::default(), &env),
+            Err(ActorError::Crypto(CryptoError::BadSignature))
+        ));
+        assert!(signer.sign_plan(&pending.plan, &[]).is_ok());
     }
 
     #[test]
@@ -897,7 +978,7 @@ mod tests {
                     commitment: n.commitment(),
                     leaf_index: view.notes.len(),
                     output: j,
-                    feed_r: FeedSecret::random().public_point(),
+                    feed_r: RegisterSecret::random().public_point(),
                     feed_ct: [Fr::from(0u64); FEED_FIELDS],
                     payload: payload.clone(),
                     key_version: 0,

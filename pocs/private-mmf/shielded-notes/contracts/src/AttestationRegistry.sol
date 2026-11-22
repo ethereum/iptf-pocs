@@ -248,8 +248,9 @@ contract AttestationRegistry is IAttestationRegistry, AccessControl {
     }
 
     /// @notice Timelocked, future activation epoch. Retires every leaf below
-    ///         `newValue` at once, so the batch call already accepts the
-    ///         successor generation ahead of the cutover.
+    ///         `newValue` from `activationEpoch`. A batch may attest at the
+    ///         current generation or the next, so the attester can re-attest at
+    ///         the new floor ahead of the cutover.
     function raiseMinAcceptedGeneration(uint64 newValue, uint256 activationEpoch) external onlyRole(TIMELOCK_ROLE) {
         if (activationEpoch <= currentEpoch()) revert ActivationNotFuture();
         if (newValue <= minAcceptedGeneration()) revert GenerationNotIncreasing();

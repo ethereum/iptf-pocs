@@ -18,17 +18,19 @@ use k256::{
             PrehashVerifier,
         },
     },
+    elliptic_curve::Generate as _,
 };
 use num_bigint::BigUint;
 
 use crate::{
     crypto::encryption,
-    domain::{
-        note::Note,
-        plan::Plan,
-        random_fr,
-    },
+    domain::random_fr,
     error::CryptoError,
+    ports::signer::{
+        ApprovedDigest,
+        DigestSigner,
+        SignerError,
+    },
     poseidon::{
         fr_to_be_bytes,
         poseidon2,
@@ -37,6 +39,9 @@ use crate::{
     },
     types::Address,
 };
+
+/// The SEC1 tag of an uncompressed point, which precedes its two coordinates.
+const SEC1_UNCOMPRESSED: u8 = 0x04;
 
 /// An ECDSA secp256k1 public key as a custody signer exports it: two 32-byte
 /// big-endian coordinates.
@@ -61,27 +66,51 @@ impl PublicSpendKey {
             limb(&self.y[16..]),
         )
     }
+
+    fn verifying_key(&self) -> Result<VerifyingKey, CryptoError> {
+        let mut sec1 = vec![SEC1_UNCOMPRESSED];
+        sec1.extend(self.x);
+        sec1.extend(self.y);
+        VerifyingKey::from_sec1_bytes(&sec1).map_err(|_| CryptoError::InvalidKey)
+    }
+
+    /// Checks a 64-byte `r ‖ s` signature over a 32-byte digest as the
+    /// circuits do: by this key, with `s` at most half the curve order.
+    pub fn verify_digest(
+        &self,
+        digest: &[u8; 32],
+        signature: &[u8; 64],
+    ) -> Result<(), CryptoError> {
+        if low_s(signature)? != *signature {
+            return Err(CryptoError::BadSignature);
+        }
+        self.verify_any_s(digest, signature)
+    }
+
+    fn verify_any_s(
+        &self,
+        digest: &[u8; 32],
+        signature: &[u8; 64],
+    ) -> Result<(), CryptoError> {
+        let signature =
+            Signature::from_slice(signature).map_err(|_| CryptoError::BadSignature)?;
+        self.verifying_key()?
+            .verify_prehash(digest, &signature)
+            .map_err(|_| CryptoError::BadSignature)
+    }
 }
 
-/// The custody signer's interface (SPEC, Transaction Plan). It is handed the
-/// plan's fields and its output openings, never a bare digest: it rebuilds the
-/// digest itself (`Plan::rebuild`) and signs its 32 bytes as a raw message
-/// hash, without exporting the key. An HSM or MPC platform implements this in
-/// the policy layer in front of its sign-only key, which is also where it
-/// checks the owners and units against what it approves; `SpendKey` is the
-/// software stand-in.
-pub trait PlanSigner: Send + Sync {
-    fn public_key(&self) -> PublicSpendKey;
-    /// Refuses with `CryptoError::PlanMismatch` if the openings do not match
-    /// the plan's output commitments.
-    fn sign_plan(&self, plan: &Plan, outputs: &[Note]) -> Result<[u8; 64], CryptoError>;
-    /// Signs an onboarding registration, rebuilding its digest from the
-    /// fields, which carry `nk`'s hash and never `nk`. Refuses with
-    /// `CryptoError::RegistrationKeyMismatch` one for another key.
-    fn sign_registration(
-        &self,
-        registration: &Registration,
-    ) -> Result<[u8; 64], CryptoError>;
+/// The same signature with `s` at most half the curve order, the form the
+/// circuits accept; one with a high `s` becomes its low-`s` twin.
+pub fn low_s(signature: &[u8; 64]) -> Result<[u8; 64], CryptoError> {
+    let signature =
+        Signature::from_slice(signature).map_err(|_| CryptoError::BadSignature)?;
+    Ok(signature
+        .normalize_s()
+        .to_bytes()
+        .as_slice()
+        .try_into()
+        .expect("an ECDSA signature is 64 bytes"))
 }
 
 /// What the custody signer signs at onboarding (SPEC, Onboarding, step 2), for
@@ -124,18 +153,13 @@ impl Registration {
 
     /// Checks a signature by `pk` over `digest`.
     pub fn verify(&self, signature: &[u8; 64]) -> Result<(), CryptoError> {
-        let mut sec1 = vec![0x04];
-        sec1.extend(self.pk.x);
-        sec1.extend(self.pk.y);
-        let key =
-            VerifyingKey::from_sec1_bytes(&sec1).map_err(|_| CryptoError::InvalidKey)?;
-        let signature =
-            Signature::from_slice(signature).map_err(|_| CryptoError::BadSignature)?;
-        key.verify_prehash(&self.digest(), &signature)
-            .map_err(|_| CryptoError::BadSignature)
+        self.pk.verify_any_s(&self.digest(), signature)
     }
 }
 
+/// A spend key in software: the stand-in for an HSM or MPC platform's key.
+/// Like one, it signs only the digests the custody policy approved
+/// (`DigestSigner`); `CustodySigner` is what the wallet calls.
 pub struct SpendKey(SigningKey);
 
 impl fmt::Debug for SpendKey {
@@ -157,8 +181,8 @@ impl SpendKey {
     }
 }
 
-impl PlanSigner for SpendKey {
-    fn public_key(&self) -> PublicSpendKey {
+impl SpendKey {
+    pub fn public_key(&self) -> PublicSpendKey {
         let point = self.0.verifying_key().to_sec1_point(false);
         PublicSpendKey {
             x: point
@@ -177,22 +201,6 @@ impl PlanSigner for SpendKey {
     }
 
     /// Deterministic (RFC 6979) and low-s.
-    fn sign_plan(&self, plan: &Plan, outputs: &[Note]) -> Result<[u8; 64], CryptoError> {
-        Ok(self.sign_digest(&plan.rebuild(outputs)?))
-    }
-
-    fn sign_registration(
-        &self,
-        registration: &Registration,
-    ) -> Result<[u8; 64], CryptoError> {
-        if registration.pk != self.public_key() {
-            return Err(CryptoError::RegistrationKeyMismatch);
-        }
-        Ok(self.sign_digest(&registration.digest()))
-    }
-}
-
-impl SpendKey {
     fn sign_digest(&self, digest: &[u8; 32]) -> [u8; 64] {
         let signature: Signature = self
             .0
@@ -203,6 +211,16 @@ impl SpendKey {
             .as_slice()
             .try_into()
             .expect("an ECDSA signature is 64 bytes")
+    }
+}
+
+impl DigestSigner for SpendKey {
+    fn public_key(&self) -> PublicSpendKey {
+        SpendKey::public_key(self)
+    }
+
+    fn sign(&self, digest: &ApprovedDigest) -> Result<[u8; 64], SignerError> {
+        Ok(self.sign_digest(digest.bytes()))
     }
 }
 
@@ -229,7 +247,13 @@ impl NullifierKey {
 
 /// owner = Poseidon1(OWNER_TAG, pk_hash, nk_hash)
 pub fn owner_value(pk: &PublicSpendKey, nk: &NullifierKey) -> Fr {
-    poseidon3(*crate::OWNER_TAG, pk.key_hash(), nk.hash())
+    owner_value_of(pk, nk.hash())
+}
+
+/// The owner value from `nk`'s hash: what a custody signer, which never sees
+/// `nk`, can compute from a registration.
+pub fn owner_value_of(pk: &PublicSpendKey, nk_hash: Fr) -> Fr {
+    poseidon3(*crate::OWNER_TAG, pk.key_hash(), nk_hash)
 }
 
 /// The viewing key `(vk, vpk)`: decrypts the note openings sent to `vpk`.
@@ -264,7 +288,8 @@ impl ViewingPubkey {
         encryption::encrypt(plaintext, &self.0, aad)
     }
 
-    /// The SEC1 encoding, as the registration digest takes it.
+    /// The compressed SEC1 encoding, 33 bytes, as the registration digest takes
+    /// it (k256 compresses by default).
     pub fn to_sec1_bytes(&self) -> Vec<u8> {
         self.0.to_sec1_bytes().to_vec()
     }
@@ -272,7 +297,7 @@ impl ViewingPubkey {
 
 /// A holder's keys under one owner value, as generated. They are held apart:
 /// `split` gives the spend key to the custody signer and the rest to the
-/// wallet. Only the agent keeps all three together, for its padding values.
+/// wallet.
 pub struct OwnerKeys {
     pub spend: SpendKey,
     pub nk: NullifierKey,
@@ -328,17 +353,28 @@ impl fmt::Debug for WalletKeys {
 }
 
 impl WalletKeys {
+    /// A wallet's keys for the spend key `pk`, which the custody signer made
+    /// and keeps: a fresh `nk` and viewing key beside its public half.
+    pub fn generate(pk: PublicSpendKey) -> Self {
+        Self {
+            pk,
+            nk: NullifierKey::random(),
+            view: ViewingKey::random(),
+        }
+    }
+
     pub fn owner(&self) -> Fr {
         owner_value(&self.pk, &self.nk)
     }
 }
 
-use k256::elliptic_curve::Generate as _;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::poseidon::fr_to_be_bytes;
+    use crate::{
+        domain::custody::CustodySigner,
+        poseidon::fr_to_be_bytes,
+    };
 
     fn hex_of(fr: Fr) -> String {
         format!("0x{}", hex::encode(fr_to_be_bytes(&fr)))
@@ -369,7 +405,7 @@ mod tests {
     /// registration whose fields change no longer verifies.
     #[test]
     fn a_registration_is_signed_for_its_own_key() {
-        let signer = secret(0x0b);
+        let signer = CustodySigner::owner(secret(0x0b));
         let registration = Registration {
             chain_id: 31337,
             pool: Address::from([1; 20]),
@@ -398,7 +434,7 @@ mod tests {
             Err(CryptoError::BadSignature)
         ));
         assert!(matches!(
-            secret(0x0c).sign_registration(&registration),
+            CustodySigner::owner(secret(0x0c)).sign_registration(&registration),
             Err(CryptoError::RegistrationKeyMismatch)
         ));
     }

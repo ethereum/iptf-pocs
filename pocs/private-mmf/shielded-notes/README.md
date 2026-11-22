@@ -3,7 +3,7 @@
 > **Status:** In Progress
 > **Privacy primitive:** confidential fund shares held as notes in a single-fund shielded pool that holds the fund's existing permissioned token, with spends authorized by a custody signature checked in-circuit and a register feed to the transfer agent bound in-circuit.
 
-The configuration of the [Private Money Market Fund](../README.md) group that is built end to end. It builds on [shielded-pool-compliance](../../private-payment/shielded-pool-compliance/), whose code it started from.
+The configuration of the [Private Money Market Fund](../README.md) group that is built end to end. It builds on [shielded-pool-compliance](../../private-payment/shielded-pool-compliance/) (the base), whose code it started from.
 
 - Notes hold units. A multiplier derived from the pool's own token balance carries the fund's daily reinvestment to every note without touching it.
 - The transfer agent is the single attester. It issues with one public aggregate deposit a day and shielded hand-outs, redeems when holders transfer notes to it, and freezes or seizes through a claim path that looks like any other transfer on-chain.
@@ -38,32 +38,34 @@ cargo build
 
 ```bash
 (cd circuits && nargo test --workspace)                 # 113 circuit tests
-forge test                                              # 125 contract tests
-cargo test --lib --features test-mocks                  # 76 unit tests
+forge test                                              # 129 contract tests
+cargo test --lib --features test-mocks                  # 86 unit tests
 cargo test --release --test tree_parity                 # the Rust tree against LeanIMT
 cargo test --release --test flows -- --test-threads=1   # 8 end-to-end flows, real proofs
 ```
 
-The costs per operation (see [Costs](#costs)) come from an ignored test, with real proofs:
+The proving times and gas in [Costs](#costs) come from an ignored test, with real proofs:
 
 ```bash
 cargo test --release --test bench -- --ignored --nocapture
 ```
 
+The gate counts come from `bb gates -b circuits/target/sn_<circuit>.json`, after `nargo compile`.
+
 Each end-to-end flow spawns its own `anvil`, deploys the stack into it with `forge script`, and drives the transfer agent and the investors' wallets against it. No node needs to be running beforehand. Every operation carries a real UltraHonk proof, checked on-chain by the generated verifiers. `--test-threads=1` runs the flows one after another, so each proof gets the whole CPU.
 
-Every flow first seeds the pool, as a deployment does: before any investor's owner value is attested, the transfer agent attests its own, padded with owner values whose keys it holds, deposits one share and freezes it, so the pool's units never return to zero. The pool itself takes an empty pool's first deposit from the agent only.
+Every flow first seeds the pool, as a deployment does: before any investor's owner value is attested, the transfer agent attests its own, padded with owner values whose `pk` and `nk` it holds, deposits one share and freezes it, so the pool's units never return to zero. The pool itself takes an empty pool's first deposit from the agent only.
 
 Each key stays with its holder, as in the SPEC's Key Model. An investor's spend key is held by its signer, apart from the wallet, which receives only signatures. The agent receives `pk`, `nk` and `vpk`; the custody signer signs the registration with `nk`'s hash and never sees `nk`. The owner of each operation proves it, and the relayer receives only the pool call's parameters.
 
 - `subscription_transfer_yield_and_redemption`: onboarding, an aggregate deposit and its hand-out tree, a transfer between investors, a reinvestment, a partial redemption, and a checkpoint.
+- `busy_four_days_with_several_flows`: two investors over four days, one of them with two owner values attested in different batches. Subscriptions, yield at an uneven rate, a payment, a crossing in, a freeze and its release, a redemption that waits overnight, and a crossing out, with the pool's counters, the positions, reconciliation and a checkpoint at the end of each day. It ends with a third investor refused by a cap of two.
 - `claims_freeze_release_and_seize`: the claim path: a freeze that loses the race to the holder's redemption, which still counts as one; then a freeze, a release and a seizure to the agent, which the agent's claim records keep from reading as a redemption. With real proofs, the owner's attempt to spend the frozen note fails on the lock.
 - `crossing_in_and_out`: a public holder deposits its own shares and withdraws them again. The withdrawal is signed first and proved later, against roots that moved in between, as with a custody approval that takes hours.
 - `register_key_rotation`: a transfer signed before the agent rotates its register key is proved after it with the same signature, and the agent reads the notes created under each key. With real proofs, a proof built for the old key is refused.
 - `outflows_and_the_halt`: the issuer keeps its administrative powers over the pool. A forced transfer out that the yield covers passes the on-chain check and is found by the agent's reconciliation; a larger one halts the pool at the agent's checkpoint, until the shares are returned and governance clears the halt.
 - `holding_periods_epochs_and_lapses`: a note handed out with a holding period, locked from the start through the claim path, which ends by itself; a proof refused in the next epoch and proved again with the same signature; two notes merged and withdrawn; and a holder whose attestation lapsed, frozen and seized through the claim path. With real proofs, a relayer's swapped payload is refused.
 - `onboarding_caps_and_batches`: the investor cap counting a holder whose attestation lapsed and whose note the agent has not read yet; units sent to a padding value, reported as such; the period's renewals, which take the standing padding with the investors, leave out a newcomer past the cap, and go out in two parts of 16.
-- `busy_four_days_with_several_flows`: two investors over four days, one of them with two owner values attested in different batches. Subscriptions, yield at an uneven rate, a payment, a crossing in, a freeze and its release, a redemption that waits overnight, and a crossing out, with the pool's counters, the positions, reconciliation and a checkpoint at the end of each day. It ends with a third investor refused by a cap of two.
 
 Each flow ends with the transfer agent's reconciliation: its register accounts for every unit in the pool, and the actors' commitment and attestation trees match the pool's and the registry's roots. [tests/README.md](tests/README.md) draws each flow as a sequence diagram of the calls each actor makes.
 
@@ -86,14 +88,14 @@ The first removes or weakens one constraint at a time in a copy of `circuits/`, 
 
 ## Costs
 
-On a 13-core Apple-silicon Linux VM, with real proofs and the optimized ZK verifiers; the method and the attestation batches are in [Measured Costs](SPEC.md#measured-costs).
+On a 13-core Apple-silicon Linux VM, with real proofs and the optimized ZK verifiers, and gas under the Osaka hardfork; the method and the attestation batches are in [Measured Costs](SPEC.md#measured-costs).
 
-| Operation | Gates | Proving | Gas |
-|-----------|-------|---------|-----|
+| Operation | Gates | Proving | Transaction gas |
+|-----------|-------|---------|-----------------|
 | Deposit | 81,051 | 0.5 s | 1.15M |
 | Transfer, owner or claim path | 200,677 | 1.0 s | 1.31M |
 | Withdraw | 103,522 | 0.6 s | 1.02M |
-| Checkpoint | | | 38k |
+| Checkpoint | | | 41k |
 
 Verification is about three-quarters to nine-tenths of each operation's gas. The transfer's paths cost the same when measured from one chain state; a transaction's gas otherwise varies with where its notes land in the tree.
 
@@ -115,7 +117,8 @@ Formatting: `cargo +nightly fmt` (`.rustfmt.toml` uses nightly-only options), `n
 `Deploy` deploys a pool for the fund's existing token, with the generated verifiers only. It deploys no mock: a mock verifier accepts proofs anyone can make. The token's issuer then allowlists the pool and exempts it from the balance limit and from forced transfers (SPEC, [Public Token Requirements](SPEC.md#public-token-requirements)).
 
 ```bash
-cp .env.example .env   # fill in the token, the role addresses and keys
+cp .env.example .env   # fill in the RPC URL, the deployer's key, the token, the role addresses and keys
+set -a; . ./.env; set +a
 FOUNDRY_PROFILE=deploy forge script contracts/script/Deploy.s.sol:Deploy \
   --rpc-url "$RPC_URL" --private-key "$PRIVATE_KEY" --broadcast --slow
 ```
@@ -124,7 +127,7 @@ FOUNDRY_PROFILE=deploy forge script contracts/script/Deploy.s.sol:Deploy \
 
 `FOUNDRY_PROFILE=deploy` is required: `forge script` simulates all of `run()` in one call frame, and the generated verifiers exceed the default profile's gas limit. `contracts/script/DeployVerifiers.s.sol` deploys the three verifiers on their own; setting the `*_VERIFIER_ADDRESS` variables from that run makes both scripts reuse them, once they have checked that each one's code is the generated verifier's. Neither script writes anything back to `deployments.toml`: it prints the addresses it deploys, and forge records them under `contracts/broadcast/`.
 
-Then seed the pool, before attesting any investor (SPEC, [Deployment Parameters](SPEC.md#deployment-parameters)): the transfer agent attests its own owner value, padded with owner values whose keys it holds, deposits one share and freezes the note through the claim path. Both need proofs, so the deploy script cannot do it. `TransferAgent::seed_deposit` and `freeze_seed` build the two operations, and `seed` in `tests/common/mod.rs` runs them.
+Then seed the pool, before attesting any investor (SPEC, [Deployment Parameters](SPEC.md#deployment-parameters)): the transfer agent attests its own owner value, padded with owner values whose `pk` and `nk` it holds, deposits one share and freezes the note through the claim path. Both need proofs, so the deploy script cannot do it. `TransferAgent::seed_deposit` and `freeze_seed` build the two operations, and `seed` in `tests/common/mod.rs` runs them.
 
 ## Limitations
 
@@ -137,14 +140,16 @@ The protocol's limitations are in the SPEC's [Limitations](SPEC.md#limitations-a
   - `recordGrant` from Rust, and disclosure under a mandate
   - the alerts to governance and the guardian on an outflow, and the daily cadence of checkpoints
   - hand-out rounds batched into one block: the tree's transfers go one after another
+  - claims sent through the agent's own node or a private channel to a builder: they go through the relayer and a public simulation like any transfer (`chain::submit`)
 - **The test setup:**
   - The end-to-end harness uses one account for governance, the guardian and the transfer agent; the Foundry tests use separate ones, so the role checks are covered there.
   - The relayer is a separate account, where the SPEC's PoC has the agent relay.
   - The mock token models the allowlist, the balance limit and the pool's exemptions, forced transfers and burns, but not freezes, wallet recovery or per-country rules. The agent's own address is subject to its balance limit.
 - **No reorg handling.** The agent and the wallets read the chain at its latest block and never roll back, so a claim counts as done as soon as it is seen, where the SPEC waits for finality. Moving the chain reading onto [chainfold](https://github.com/ethsystems/works), which follows a safe head and rolls back on a reorg, is the planned fix.
-- **The agent's state:** the claim records, the register keys and the salt key live in memory. They cannot be rebuilt from the chain, so persisting them is the operator's job; a register key prepared for a rotation, before sending `setRegisterKey`.
-- **The custody signer** is a software key. It rebuilds each plan and registration before signing, but sets no limit on `expiry`.
-- **The generation floor has no ceiling,** as in the base. `raiseMinAcceptedGeneration` checks the new floor against neither the current generation nor the attestations issued under it. Every circuit checks the floor, so a floor above the agent's attestations stops every operation, withdrawals included, from its activation epoch until the agent re-attests, one generation per batch. The base's other implementation limitations do not apply: the wallet keeps no state it cannot rebuild from the chain, there is one attester and no revocation tree, and the pool pins the epoch length.
+- **The agent's state lives in memory, with no export:** every investor's `nk`, its own `nk` and viewing key, the register keyring, the salt key and the claim records. None of it can be rebuilt from the chain, and `TransferAgent::with_keys` makes fresh keys, so a restarted agent cannot read earlier notes, open past register hashes or claim. A production agent persists all of it, the keyring with a key prepared for a rotation before sending `setRegisterKey`.
+- **The custody signers' keys** are software keys, behind the `DigestSigner` seam an HSM or MPC adapter would implement: the investor's, and the transfer agent's own key and claim key, which the agent takes through `TransferAgent::with_keys`. Claims also come in two steps (`prepare_claim`, `finish_claim`), for an approval that takes time. The policy in front of it (`CustodySigner`) rebuilds each plan and registration, checks that the plan's path is its role's, refuses an `nk` it registered for another pool, makes each signature's `s` low and checks the signature before returning it, and can hold a payee list of owner values and withdrawal addresses, but sets no limit on `expiry`.
+- **The generation floor is not bounded above,** as in the base. `raiseMinAcceptedGeneration` checks the new floor against neither the current generation nor the attestations issued under it. Every circuit checks the floor, so a floor above the agent's attestations stops every operation, withdrawals included, from its activation epoch until the agent re-attests, one generation per batch. The base's other implementation limitations do not apply: the wallet keeps no state it cannot rebuild from the chain, there is one attester and no revocation tree, and the pool pins the epoch length.
+- **The CRS download:** the prover fetches Barretenberg's CRS over plain HTTP and checks only its length. A tampered CRS can only make proofs fail: soundness rests on the verifier's key, not on the prover's copy of the CRS.
 - **The toolchain** is Noir 1.0.0 with Barretenberg 6.0.0.
 
 ## Layout
@@ -157,11 +162,14 @@ shielded-notes/
 │   └── deposit/ transfer/ withdraw/
 ├── contracts/
 │   ├── src/                    ShieldedPool, AttestationRegistry, CompositeVerifier,
-│   │                           MockFundToken, generated verifiers
-│   ├── script/                 Deploy, DeployVerifiers, TreeParity
+│   │                           PublicInputs, interfaces/, mocks/ (the fund token and
+│   │                           mock verifiers), verifiers/ (generated)
+│   ├── script/                 Deploy, DeployLocal, DeployVerifiers, TreeParity
 │   └── test/
-├── src/                        Rust: domain, chain adapter, prover, wallet, transfer agent
-├── tests/                      end-to-end flows, tree parity, the benchmark
+├── src/                        Rust: domain/ (keys, notes, plan, feed, trees, witnesses,
+│                               custody signer), ports/ and adapters/ (prover, signer),
+│                               crypto/, chain, client, wallet, transfer agent, types, errors
+├── tests/                      end-to-end flows, tree parity, the benchmark; common/, the harness
 ├── examples/                   sign_digest, for the circuit test fixtures
 └── scripts/                    generate-verifiers.sh, mutate-circuits.py, mutate-contracts.py
 ```

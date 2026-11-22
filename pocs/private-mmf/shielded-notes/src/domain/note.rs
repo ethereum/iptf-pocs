@@ -17,7 +17,8 @@ use crate::{
 pub const LOCK_FREEZE: u64 = 1;
 pub const LOCK_HOLD: u64 = 2;
 
-/// A lock's terms. The note stores only their hash.
+/// A lock's terms. The note stores only their hash. Named as in the circuits
+/// (`lock::LockOpening`); the SPEC calls them lock terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LockOpening {
     pub reason: u64,
@@ -50,7 +51,9 @@ impl LockOpening {
         }
     }
 
-    /// 0 for no lock, else Poseidon1(LOCK_TAG, reason, release_after, claim_party).
+    /// 0 when `reason` is 0 (no lock), else
+    /// Poseidon1(LOCK_TAG, reason, release_after, claim_party). Every constructor
+    /// sets a reason for a lock, so all-zero terms mean unlocked.
     pub fn value(&self) -> Fr {
         if self.reason == 0 {
             return Fr::from(0u64);

@@ -13,6 +13,7 @@ use common::*;
 use shielded_notes::{
     agent::{
         AGENT_ID,
+        ATTESTATION_PERIOD,
         ClaimAction,
         Holder,
         PADDING_ID,
@@ -27,7 +28,7 @@ use shielded_notes::{
     },
     client,
     domain::{
-        keys::PlanSigner,
+        keys::ViewingKey,
         note::LockOpening,
     },
     error::{
@@ -59,8 +60,9 @@ async fn subscription_transfer_yield_and_redemption() {
     let share = u128::from(SHARE);
     assert_pool(&h, 0, 0).await;
     // Before any investor: the agent attests its own owner value (padded with
-    // owner values it holds keys for), deposits 1 share into it, and freezes
-    // that note through the claim path. `U` never returns to 0 after this.
+    // owner values whose `pk` and `nk` it holds), deposits 1 share into it, and
+    // freezes that note through the claim path. `U` never returns to 0 after
+    // this.
     seed(&h, &mut agent).await;
     assert_pool(&h, share, share).await;
     // Each investor's keys, split at creation: `sk` to the custody signer,
@@ -180,14 +182,11 @@ async fn subscription_transfer_yield_and_redemption() {
     // 1.01 and every note is worth 1% more shares without being touched. The
     // pool reads m from its balance at each deposit and withdrawal.
     let pool_before = h.balance(h.deployment.pool).await;
-    h.token(AGENT)
-        .reinvest(vec![h.deployment.pool], U256::from(100 * BASIS_POINT))
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(
+        h.token(AGENT)
+            .reinvest(vec![h.deployment.pool], U256::from(100 * BASIS_POINT)),
+    )
+    .await;
     assert_eq!(
         h.balance(h.deployment.pool).await,
         pool_before + pool_before / 100
@@ -248,7 +247,13 @@ async fn subscription_transfer_yield_and_redemption() {
     let before = h.balance(agent_address).await;
     let w = agent
         .wallet
-        .withdraw(&agent.signer, &view, &env, &note, to_address(agent_address))
+        .withdraw(
+            agent.signer(),
+            &view,
+            &env,
+            &note,
+            to_address(agent_address),
+        )
         .unwrap();
     relay_withdraw(&agent_client, &w)
         .await
@@ -259,14 +264,7 @@ async fn subscription_transfer_yield_and_redemption() {
         80 * u128::from(SHARE) * 101 / 100,
         "80 units at m = 1.01"
     );
-    h.token(AGENT)
-        .burn(agent_address, U256::from(paid))
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(h.token(AGENT).burn(agent_address, U256::from(paid))).await;
     assert!(
         agent
             .redemptions(&agent_client.view().await.expect("read the chain"))
@@ -289,6 +287,7 @@ async fn subscription_transfer_yield_and_redemption() {
     chain::checkpoint(
         &h.provider(AGENT),
         &h.deployment,
+        env.epoch,
         agent.register_hash(env.epoch),
         agent.total_units(),
     )
@@ -382,30 +381,9 @@ async fn busy_four_days_with_several_flows() {
     // Alice crosses in 40 shares' worth of units from 50 shares she holds
     // publicly. The agent knows her public address, so it counts as hers.
     let alice_public = h.account(HOLDER);
-    issuer
-        .setAllowlisted(alice_public, true)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
-    issuer
-        .mint(alice_public, U256::from(50 * SHARE))
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
-    h.token(HOLDER)
-        .approve(h.deployment.pool, U256::MAX)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(issuer.setAllowlisted(alice_public, true)).await;
+    send(issuer.mint(alice_public, U256::from(50 * SHARE))).await;
+    send(h.token(HOLDER).approve(h.deployment.pool, U256::MAX)).await;
     agent
         .register_public_holder(to_address(alice_public), "INV-ALICE")
         .expect("a verified investor");
@@ -515,7 +493,13 @@ async fn busy_four_days_with_several_flows() {
     let before = h.balance(agent_address).await;
     let w = agent
         .wallet
-        .withdraw(&agent.signer, &view, &env, &note, to_address(agent_address))
+        .withdraw(
+            agent.signer(),
+            &view,
+            &env,
+            &note,
+            to_address(agent_address),
+        )
         .unwrap();
     relay_withdraw(&agent_client, &w)
         .await
@@ -526,27 +510,13 @@ async fn busy_four_days_with_several_flows() {
         paid > 50 * share * m3 / s,
         "the redemption accrued overnight"
     );
-    issuer
-        .burn(agent_address, U256::from(paid))
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(issuer.burn(agent_address, U256::from(paid))).await;
     (b, u) = (b - paid, u - 50 * share);
 
     // Bob crosses out: his first owner value's remaining note, to his public
     // address.
     let bob_public = h.account(OTHER_HOLDER);
-    issuer
-        .setAllowlisted(bob_public, true)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(issuer.setAllowlisted(bob_public, true)).await;
     agent
         .register_public_holder(to_address(bob_public), "INV-BOB")
         .expect("a verified investor");
@@ -574,7 +544,7 @@ async fn busy_four_days_with_several_flows() {
         .find(|e| {
             !e.spent
                 && e.holder.as_ref().map(Holder::as_str) == Some("INV-BOB")
-                && e.opening == LockOpening::freeze()
+                && e.lock_terms == LockOpening::freeze()
         })
         .unwrap()
         .commitment;
@@ -608,14 +578,11 @@ async fn busy_four_days_with_several_flows() {
 
 /// The issuer's daily reinvestment into the pool, at `bps` basis points.
 async fn reinvest(h: &Harness, bps: u64) {
-    h.token(AGENT)
-        .reinvest(vec![h.deployment.pool], U256::from(bps * BASIS_POINT))
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(
+        h.token(AGENT)
+            .reinvest(vec![h.deployment.pool], U256::from(bps * BASIS_POINT)),
+    )
+    .await;
 }
 
 /// The end of a day: the pool's counters `B` and `U`, the investors' positions
@@ -641,6 +608,7 @@ async fn close_the_day(
     chain::checkpoint(
         &h.provider(AGENT),
         &h.deployment,
+        env.epoch,
         agent.register_hash(env.epoch),
         agent.total_units(),
     )
@@ -719,10 +687,11 @@ async fn claims_freeze_release_and_seize() {
     relay_transfer(&relayer, &built).await.expect("freeze");
     let view = relayer.view().await.expect("read the chain");
     agent.read_feed(&view).expect("read the feed");
+    let frozen = built.outputs[0].commitment();
     assert!(
-        agent.register.iter().any(|e| !e.spent
-            && e.note.units > 0
-            && e.opening == shielded_notes::domain::note::LockOpening::freeze()),
+        agent.register.iter().any(|e| e.commitment == frozen
+            && !e.spent
+            && e.lock_terms == shielded_notes::domain::note::LockOpening::freeze()),
         "the agent reads the freeze terms from the feed"
     );
     alice.wallet.scan(&view);
@@ -755,13 +724,13 @@ async fn claims_freeze_release_and_seize() {
                 shielded_notes::wallet::Output {
                     owner: bob.owner(),
                     units: 90 * SHARE,
-                    opening: shielded_notes::domain::note::LockOpening::NONE,
+                    lock_terms: shielded_notes::domain::note::LockOpening::NONE,
                     vpk: bob.vpk(),
                 },
                 shielded_notes::wallet::Output {
                     owner: alice.owner(),
                     units: 0,
-                    opening: shielded_notes::domain::note::LockOpening::NONE,
+                    lock_terms: shielded_notes::domain::note::LockOpening::NONE,
                     vpk: alice.vpk(),
                 },
             ],
@@ -869,30 +838,9 @@ async fn crossing_in_and_out() {
     // mints them there, and the holder approves the pool to pull them.
     let holder_address = h.account(HOLDER);
     let issuer = h.token(AGENT);
-    issuer
-        .setAllowlisted(holder_address, true)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
-    issuer
-        .mint(holder_address, U256::from(50 * SHARE))
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
-    h.token(HOLDER)
-        .approve(h.deployment.pool, U256::MAX)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(issuer.setAllowlisted(holder_address, true)).await;
+    send(issuer.mint(holder_address, U256::from(50 * SHARE))).await;
+    send(h.token(HOLDER).approve(h.deployment.pool, U256::MAX)).await;
 
     // Crossing in: a deposit from the holder's own address, the funding address
     // the proof binds. At m = 1 the pool pulls 50 shares for 50 units.
@@ -922,7 +870,8 @@ async fn crossing_in_and_out() {
     // plan holds no root, so the wallet takes the roots only when it proves.
     let pending = holder
         .wallet
-        .prepare_withdraw(&env, &note, to_address(holder_address));
+        .prepare_withdraw(&env, &note, to_address(holder_address))
+        .unwrap();
     let signature = holder.signer.sign_plan(&pending.plan, &[]).unwrap();
 
     // Meanwhile the agent attests a new investor and issues, which moves both roots.
@@ -966,7 +915,7 @@ fn output(owner: &Investor, units: u64) -> Output {
     Output {
         owner: owner.owner(),
         units,
-        opening: LockOpening::NONE,
+        lock_terms: LockOpening::NONE,
         vpk: owner.vpk(),
     }
 }
@@ -1070,7 +1019,8 @@ async fn outflows_and_the_halt() {
     // one snapshot of the register's units serves them all.
     let units = agent.total_units();
     let checkpoint = || async {
-        chain::checkpoint(&h.provider(AGENT), &h.deployment, B256::ZERO, units)
+        let epoch = agent_client.env().await.expect("read the pool").epoch;
+        chain::checkpoint(&h.provider(AGENT), &h.deployment, epoch, B256::ZERO, units)
             .await
             .expect("checkpoint")
     };
@@ -1093,23 +1043,9 @@ async fn outflows_and_the_halt() {
     let pool = h.deployment.pool;
     let issuer = h.token(AGENT);
     let issuer_address = h.account(AGENT);
-    issuer
-        .reinvest(vec![pool], U256::from(100 * BASIS_POINT))
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(issuer.reinvest(vec![pool], U256::from(100 * BASIS_POINT))).await;
     let small = U256::from(h.balance(pool).await / 200);
-    issuer
-        .forceTransfer(pool, issuer_address, small)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(issuer.forceTransfer(pool, issuer_address, small)).await;
     assert_eq!(
         agent
             .unexplained_outflows(&agent_client.view().await.expect("read the chain"))
@@ -1125,14 +1061,7 @@ async fn outflows_and_the_halt() {
     // A forced transfer of 1%, with no yield since the last checkpoint: m falls
     // below what that checkpoint recorded, so the next one latches the halt.
     let large = U256::from(h.balance(pool).await / 100);
-    issuer
-        .forceTransfer(pool, issuer_address, large)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(issuer.forceTransfer(pool, issuer_address, large)).await;
     assert_eq!(
         agent
             .unexplained_outflows(&agent_client.view().await.expect("read the chain"))
@@ -1153,14 +1082,7 @@ async fn outflows_and_the_halt() {
     alice.wallet.scan(&view);
     let note = alice.wallet.spendable(env.epoch)[0];
     let alice_address = h.account(HOLDER);
-    issuer
-        .setAllowlisted(alice_address, true)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(issuer.setAllowlisted(alice_address, true)).await;
     let w = alice
         .wallet
         .withdraw(&alice.signer, &view, &env, &note, to_address(alice_address))
@@ -1174,14 +1096,7 @@ async fn outflows_and_the_halt() {
     );
 
     // The issuer returns the shares, and governance clears the halt.
-    issuer
-        .transfer(pool, small + large)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(issuer.transfer(pool, small + large)).await;
     chain::clear_halt(&h.provider(AGENT), &h.deployment)
         .await
         .expect("clear the halt");
@@ -1251,7 +1166,7 @@ async fn holding_periods_epochs_and_lapses() {
     assert!(
         agent.register.iter().any(|e| {
             e.holder.as_ref().map(Holder::as_str) == Some("INV-BOB")
-                && e.opening == LockOpening::hold(until)
+                && e.lock_terms == LockOpening::hold(until)
         }),
         "the agent reads the hold from the feed"
     );
@@ -1367,14 +1282,7 @@ async fn holding_periods_epochs_and_lapses() {
         .find(|n| n.note.units == merged)
         .unwrap();
     let alice_address = h.account(HOLDER);
-    h.token(AGENT)
-        .setAllowlisted(alice_address, true)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(h.token(AGENT).setAllowlisted(alice_address, true)).await;
     let w = alice
         .wallet
         .withdraw(&alice.signer, &view, &env, &note, to_address(alice_address))
@@ -1387,7 +1295,7 @@ async fn holding_periods_epochs_and_lapses() {
     // Every attestation lapses. Bob can no longer move his notes. The agent has
     // revoked him: it renews every other value it attests, not his, then
     // freezes Bob's note in place and seizes it.
-    h.advance_epochs(30).await;
+    h.advance_epochs(ATTESTATION_PERIOD).await;
     let view = relayer.view().await.expect("read the chain");
     let env = relayer.env().await.expect("read the pool");
     bob.wallet.scan(&view);
@@ -1471,8 +1379,9 @@ async fn onboarding_caps_and_batches() {
 
     // Alice pays Bob, then sends units to one of the agent's padding values.
     // The agent does not read the feed in between.
-    let (padding, padding_vpk) =
-        (agent.padding[0].owner(), agent.padding[0].view.public_key());
+    // No one reads a padding value's payloads, so any `vpk` will do: the agent
+    // reads the note through the feed.
+    let (padding, padding_vpk) = (agent.padding[0], ViewingKey::random().public_key());
     for (to, vpk, units) in [
         (bob.owner(), bob.vpk(), 10 * SHARE),
         (padding, padding_vpk, 5 * SHARE),
@@ -1490,7 +1399,7 @@ async fn onboarding_caps_and_batches() {
     // A month on, every attestation has lapsed. Alice and Bob still hold notes,
     // so both still count and Carol is refused, though the agent has not read
     // Bob's note: the cap check reads the feed first.
-    h.advance_epochs(31).await;
+    h.advance_epochs(ATTESTATION_PERIOD + 1).await;
     let client = h.client(AGENT);
     let view = client.view().await.expect("read the chain");
     let env = client.env().await.expect("read the pool");
@@ -1522,7 +1431,7 @@ async fn onboarding_caps_and_batches() {
         agent
             .padding
             .iter()
-            .all(|k| renewed.iter().any(|r| r.owner == k.owner())),
+            .all(|o| renewed.iter().any(|r| r.owner == *o)),
         "every standing padding value is renewed"
     );
     assert_register_reconciles(&h, &mut agent).await;

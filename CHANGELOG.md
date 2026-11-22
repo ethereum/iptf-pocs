@@ -24,6 +24,15 @@ Use `[repo]` for repository-wide changes (CI, templates, docs).
 
 ## Unreleased
 
+### [private-mmf]
+- **Breaking**: `checkpoint(epoch, registerHash, expectedUnits)` takes the epoch, refuses any but the current one (`WrongEpoch`) and emits it, so the event names the epoch whose salt opens the register hash. It is also `nonReentrant`, so a call from inside the pool's token call cannot read `m` mid-operation and latch a false halt.
+- **Changed**: the custody keys sit behind a `DigestSigner` port, which an HSM or MPC adapter implements, and `CustodySigner` is the policy in front of it. The policy rebuilds each plan and registration before signing, signs only its role's path, refuses an `nk` already registered for another pool, makes each signature's `s` low and verifies it, and can hold a payee list of owner values and withdrawal addresses. `PlanSigner` is removed. The transfer agent takes its own key and claim key through `TransferAgent::with_keys`, keeps its register keys in a `RegisterKeyring`, and makes claims in two steps (`prepare_claim`, `finish_claim`) for an approval that takes time. It keeps only `pk`, `nk` and `vpk` for its padding owner values, witnesses print their public inputs only, and the register key and the feed's per-proof secret are distinct types.
+- **Changed**: the constructor and `setVerifier` require code at the verifier address (`NoCode`), and a withdrawal to the pool itself reverts (`RecipientIsPool`); the wallet refuses one before it signs or proves.
+- **Changed**: the test chain runs the Osaka hardfork, mainnet's since Fusaka, which reprices the MODEXP precompile the optimized verifiers call; the SPEC's Measured Costs and the README name it. The Rust binding of the verifiers' errors matches the optimized verifiers, and a unit test checks it against their selector constants.
+- **Changed**: SPEC: a fresh `nk` and `vk` per pool; the transfer's ordering, with the recipient payload before the signature and the register feed after it; the 64-byte low-`s` signature format; the recipient payload's `sealring` suite and tag; governance powers and events; the register hash's reserved IDs; the register feed's scalars as two range-checked 128-bit limbs below Grumpkin's group order, with the secp256k1 and Grumpkin generators named apart; and a Limitations entry on revoking one holder at once.
+- **Added**: REQUIREMENTS 5.8, Liveness: each configuration states what holders can do while the transfer agent is not operating, and how operation resumes.
+- **Fixed**: the end-to-end flows start the chain at a fixed time, so a run across midnight UTC no longer fails, and the freeze flow's assertion checks the freeze's own output. A signature that does not verify fails before a witness is built, a failed `finish_claim` can be retried, and the investor ID `unknown` is refused, since it would merge with the notes of unknown owners.
+
 ### [private-repo]
 - **Added**: `eez-member` implementation of the SPEC, on RISC Zero 3.1 and anvil:
   - the leg statement, a GBP-for-EUR swap rule and the batch statement as guests;
@@ -73,6 +82,8 @@ Use `[repo]` for repository-wide changes (CI, templates, docs).
 - **Added**: owner powers table and deployment conditions in `SPEC.md` and `README.md`.
 
 ### [private-mmf]
+- **Added**: the shielded-notes implementation in `shielded-notes/`: Noir circuits for deposit, transfer and withdraw; the pool and attestation registry contracts with their generated verifiers; and a Rust library with the investor's wallet, the transfer agent and the chain client. End-to-end flows run on anvil with mock and real proofs, and `tests/bench.rs` measures proving time and gas.
+- **Added**: `shielded-notes/SPEC.md`: notes in an omnibus pool on shielded-pool-compliance, a multiplier derived on-chain from the pool's balance and units, the transfer agent as the single attester with a register feed bound in-circuit and a claim path for freeze and seizure, and ECDSA secp256k1 plan signatures checked in-circuit, so spend keys can stay in HSM or MPC custody.
 - **Added**: approach folder for the private money market fund PoC: `REQUIREMENTS.md` (shared requirements), `README.md` (scope, PoC list, assumptions, threat model) and a stub `shielded-notes/SPEC.md`.
 
 ### [tee_swap]

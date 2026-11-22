@@ -15,6 +15,9 @@ contract HookedToken is ERC20 {
     address public sink;
     uint256 public skim;
 
+    bool public reentering;
+    bool public reentered;
+
     bool public probing;
     bytes32 public probedNullifier;
     uint256 public seenCommitments;
@@ -33,6 +36,11 @@ contract HookedToken is ERC20 {
         skim = skim_;
     }
 
+    function armCheckpoint(address pool_) external {
+        pool = pool_;
+        reentering = true;
+    }
+
     function armProbe(address pool_, bytes32 nullifier) external {
         pool = pool_;
         probing = true;
@@ -40,8 +48,19 @@ contract HookedToken is ERC20 {
     }
 
     function _update(address from, address to, uint256 value) internal override {
+        bool poolCall = pool != address(0) && (from == pool || to == pool);
+        // Armed to reenter, the token calls the checkpoint before it moves the
+        // shares, while the pool has counted the operation's units but not its
+        // shares.
+        if (poolCall && reentering) {
+            reentering = false;
+            ShieldedPool p = ShieldedPool(pool);
+            try p.checkpoint(p.currentEpoch(), bytes32(0), p.totalUnits()) {
+                reentered = true;
+            } catch {}
+        }
         super._update(from, to, value);
-        if (pool == address(0) || (from != pool && to != pool)) return;
+        if (!poolCall) return;
         if (skim != 0) {
             uint256 amount = skim;
             skim = 0;
@@ -63,7 +82,7 @@ contract HookedToken is ERC20 {
 ///         that also moves shares out of the pool during that call would lower
 ///         m inside the pool's own operation, where the check before the call
 ///         cannot see it; the check after it reverts the operation, outflow
-///         included (council 2, C24).
+///         included.
 contract TokenCallTest is PoolTestBase {
     HookedToken internal hooked;
     ShieldedPool internal hpool;
@@ -125,6 +144,24 @@ contract TokenCallTest is PoolTestBase {
         vm.prank(alice);
         vm.expectRevert(ShieldedPool.MultiplierDecreased.selector);
         hpool.deposit(d);
+    }
+
+    /// @dev A checkpoint from inside the pool's token call would read U and B
+    ///      mid-operation. In a deposit, before the shares move, U counts the
+    ///      deposit and B does not, so m reads low and the checkpoint would
+    ///      latch a false halt. Here the token calls it at that point, as the
+    ///      transfer agent, as an agent contract it calls back could be.
+    function testACheckpointInsideATokenCallIsRefused() public {
+        _hdeposit(1_000_000);
+        vm.prank(timelock);
+        hpool.setTransferAgent(address(hooked));
+        hooked.armCheckpoint(address(hpool));
+
+        _hdeposit(1_000);
+
+        assertFalse(hooked.reentered(), "the checkpoint was refused");
+        assertFalse(hpool.halted(), "no false halt");
+        assertEq(hpool.totalUnits(), SEED_UNITS + 1_001_000, "the deposit went through");
     }
 
     function testAnOutflowInsideAWithdrawalReverts() public {

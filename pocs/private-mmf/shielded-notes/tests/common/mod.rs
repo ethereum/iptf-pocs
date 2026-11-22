@@ -27,6 +27,10 @@ use std::{
 };
 
 use alloy::{
+    contract::{
+        CallBuilder,
+        CallDecoder,
+    },
     network::EthereumWallet,
     primitives::{
         Address as AlloyAddress,
@@ -60,10 +64,9 @@ use shielded_notes::{
         Client,
     },
     domain::{
+        custody::CustodySigner,
         keys::{
             OwnerKeys,
-            PlanSigner,
-            SpendKey,
             ViewingPubkey,
         },
         witness::{
@@ -139,6 +142,16 @@ pub fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// Noon UTC on 2026-01-01, where each chain starts. A run takes minutes, so
+/// its chain never crosses an epoch boundary on its own, whatever the wall
+/// clock says; `advance_epochs` moves it by whole epochs.
+const START_TIMESTAMP: u64 = 1_767_268_800;
+
+/// The hardfork each chain runs: mainnet's since Fusaka. Gas depends on it,
+/// since Osaka reprices MODEXP, which the verifiers call, and anvil's default
+/// changes with its version.
+const HARDFORK: &str = "osaka";
+
 pub struct Harness {
     _anvil: alloy::node_bindings::AnvilInstance,
     pub endpoint: String,
@@ -158,7 +171,11 @@ impl Harness {
     /// As `start`; `pool_admin_exempt = false` models the policy fallback, where
     /// the issuer keeps its administrative powers over the pool.
     pub fn start_with(agent: &TransferAgent, pool_admin_exempt: bool) -> Self {
-        let anvil = alloy::node_bindings::Anvil::new().chain_id(31337).spawn();
+        let anvil = alloy::node_bindings::Anvil::new()
+            .chain_id(31337)
+            .args(["--timestamp", &START_TIMESTAMP.to_string()])
+            .args(["--hardfork", HARDFORK])
+            .spawn();
         let mut providers = Vec::new();
         let mut accounts = Vec::new();
         for key in ANVIL_KEYS {
@@ -355,6 +372,13 @@ fn parse_addr(blob: &str, label: &str) -> AlloyAddress {
 
 // ========== Proving and submitting ==========
 
+/// Sends a contract call and waits for its receipt.
+pub async fn send<P: Provider, D: CallDecoder>(
+    call: CallBuilder<P, D>,
+) -> TransactionReceipt {
+    call.send().await.unwrap().get_receipt().await.unwrap()
+}
+
 // The owner of an operation proves it with its own prover and hands the
 // submitting account only the `Submission`; the witness never reaches it.
 
@@ -391,7 +415,7 @@ pub async fn submit_deposit(
 pub struct Investor {
     pub id: String,
     pub jurisdiction: String,
-    pub signer: SpendKey,
+    pub signer: CustodySigner,
     pub wallet: Wallet,
 }
 
@@ -401,7 +425,7 @@ impl Investor {
         Self {
             id: id.to_string(),
             jurisdiction: "J1".to_string(),
-            signer,
+            signer: CustodySigner::owner(signer),
             wallet: Wallet::new(keys),
         }
     }
@@ -549,36 +573,15 @@ pub async fn seed(h: &Harness, agent: &mut TransferAgent) {
 pub async fn mint_for_deposit(h: &Harness, units: u64) {
     let token = h.token(AGENT);
     let agent_address = h.account(AGENT);
-    token
-        .setAllowlisted(agent_address, true)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(token.setAllowlisted(agent_address, true)).await;
     let m = chain::pool_totals(&h.provider(AGENT), &h.deployment)
         .await
         .expect("read the pool's totals")
         .multiplier;
     let s = U256::from(shielded_notes::S);
     let shares = (U256::from(units) * m).div_ceil(s);
-    token
-        .mint(agent_address, shares)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
-    token
-        .approve(h.deployment.pool, U256::MAX)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(token.mint(agent_address, shares)).await;
+    send(token.approve(h.deployment.pool, U256::MAX)).await;
 }
 
 /// The day's issuance (SPEC, Subscription): the issuer mints the day's shares
@@ -593,7 +596,13 @@ pub async fn aggregate_deposit(h: &Harness, agent: &mut TransferAgent, units: u6
     agent.read_feed(&view).expect("read the feed");
     let (w, payload) = agent
         .wallet
-        .deposit(&agent.signer, &view, &env, units, to_address(agent_address))
+        .deposit(
+            agent.signer(),
+            &view,
+            &env,
+            units,
+            to_address(agent_address),
+        )
         .expect("build deposit");
     submit_deposit(&client, &w, &payload)
         .await

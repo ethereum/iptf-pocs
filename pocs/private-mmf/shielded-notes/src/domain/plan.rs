@@ -29,7 +29,7 @@ pub struct Plan {
     pub op: u64,
     pub path: u64,
     pub nullifiers: [Fr; 2],
-    pub outputs: [Fr; 2],
+    pub output_commitments: [Fr; 2],
     pub public_units: u64,
     pub recipient: Fr,
     pub expiry: u64,
@@ -45,8 +45,8 @@ impl Plan {
             Fr::from(self.path),
             self.nullifiers[0],
             self.nullifiers[1],
-            self.outputs[0],
-            self.outputs[1],
+            self.output_commitments[0],
+            self.output_commitments[1],
             Fr::from(self.public_units),
             self.recipient,
             Fr::from(self.expiry),
@@ -61,7 +61,7 @@ impl Plan {
         if outputs.len() > 2 {
             return Err(CryptoError::PlanMismatch);
         }
-        for (j, committed) in self.outputs.iter().enumerate() {
+        for (j, committed) in self.output_commitments.iter().enumerate() {
             let rebuilt = outputs.get(j).map_or(Fr::from(0u64), Note::commitment);
             if rebuilt != *committed {
                 return Err(CryptoError::PlanMismatch);
@@ -77,11 +77,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        domain::keys::{
-            NullifierKey,
-            PlanSigner,
-            SpendKey,
-            owner_value,
+        domain::{
+            custody::CustodySigner,
+            keys::{
+                NullifierKey,
+                SpendKey,
+                owner_value,
+            },
         },
         poseidon::fr_to_be_bytes,
     };
@@ -114,7 +116,7 @@ mod tests {
             op: OP_DEPOSIT,
             path: PATH_OWNER,
             nullifiers: [Fr::from(0u64); 2],
-            outputs: [note.commitment(), Fr::from(0u64)],
+            output_commitments: [note.commitment(), Fr::from(0u64)],
             public_units: 1_000_000,
             recipient: Fr::from(
                 BigUint::parse_bytes(b"70997970c51812dc3a010c7d01b50e0d17dc79c8", 16)
@@ -127,7 +129,7 @@ mod tests {
             "0x173341b1f88150e34f1740b9431d6b57d8ba6afcf9809d9fa52260b8b7c3ce03"
         );
         assert_eq!(
-            key.sign_plan(&plan, &[note]).unwrap()[..4],
+            CustodySigner::owner(key).sign_plan(&plan, &[note]).unwrap()[..4],
             [121, 63, 243, 18]
         );
     }
@@ -174,7 +176,7 @@ mod tests {
             path: PATH_OWNER,
             nullifiers: inputs
                 .map(|n| crate::domain::note::nullifier(n.commitment(), &nk)),
-            outputs: outputs.map(|n| n.commitment()),
+            output_commitments: outputs.map(|n| n.commitment()),
             public_units: 0,
             recipient: Fr::from(0u64),
             expiry: 2_000_073_600,
@@ -184,7 +186,9 @@ mod tests {
             "0x108655dbee56ee379030729dd7750fd339c221fa3fddaa173a0f6f128b96360c"
         );
         assert_eq!(
-            key.sign_plan(&plan, &outputs).unwrap()[..4],
+            CustodySigner::owner(key)
+                .sign_plan(&plan, &outputs)
+                .unwrap()[..4],
             [147, 18, 2, 197]
         );
     }
@@ -204,7 +208,7 @@ mod tests {
                 crate::domain::note::nullifier(input.commitment(), &nk),
                 Fr::from(0u64),
             ],
-            outputs: [Fr::from(0u64); 2],
+            output_commitments: [Fr::from(0u64); 2],
             public_units: 1000,
             recipient: Fr::from(address("3c44cdddb6a900fa2b585dd299e03d12fa4293bc")),
             expiry: 2_000_073_600,
@@ -213,7 +217,10 @@ mod tests {
             format!("0x{}", hex::encode(fr_to_be_bytes(&plan.digest()))),
             "0x096e90955a8251afe5cb9aca732433d4e65413f7cd39ee765dc92b1f8f59aa61"
         );
-        assert_eq!(key.sign_plan(&plan, &[]).unwrap()[..4], [216, 138, 34, 25]);
+        assert_eq!(
+            CustodySigner::owner(key).sign_plan(&plan, &[]).unwrap()[..4],
+            [216, 138, 34, 25]
+        );
     }
 
     /// A signer shown outputs other than the plan's refuses to sign: a
@@ -223,7 +230,7 @@ mod tests {
     /// this signer does not check.
     #[test]
     fn signer_refuses_openings_that_do_not_match_the_plan() {
-        let key = SpendKey::random();
+        let key = CustodySigner::owner(SpendKey::random());
         let paid = Note {
             token: Fr::from(1u64),
             units: 100,
@@ -241,7 +248,7 @@ mod tests {
             op: OP_TRANSFER,
             path: PATH_OWNER,
             nullifiers: [Fr::from(6u64), Fr::from(7u64)],
-            outputs: [paid.commitment(), Fr::from(0u64)],
+            output_commitments: [paid.commitment(), Fr::from(0u64)],
             public_units: 0,
             recipient: Fr::from(0u64),
             expiry: 11,

@@ -21,7 +21,6 @@ use num_bigint::BigUint;
 
 pub const MAX_COMMITMENT_TREE_DEPTH: u64 = 32;
 pub const MAX_ATTESTATION_TREE_DEPTH: u64 = 20;
-pub const MAX_HISTORICAL_ROOTS: u64 = 300;
 pub const EPOCH_SECONDS: u64 = 86400;
 
 /// Multiplier scale: m = S means one unit is worth one share.
@@ -47,7 +46,7 @@ pub static LOCK_TAG: LazyLock<Fr> = LazyLock::new(|| two_to_160() + Fr::from(18u
 pub static PLAN_TAG: LazyLock<Fr> = LazyLock::new(|| two_to_160() + Fr::from(19u64));
 pub static FEED_TAG: LazyLock<Fr> = LazyLock::new(|| two_to_160() + Fr::from(20u64));
 
-// These constants are hardcoded in Noir globals and Solidity constants. Any
+// The two tree depths are hardcoded in Noir globals and Solidity constants. Any
 // change requires regenerating verifiers and updating both.
 const _COMMITMENT_DEPTH_COUPLING: [(); 32] = [(); MAX_COMMITMENT_TREE_DEPTH as usize];
 const _ATTESTATION_DEPTH_COUPLING: [(); 20] = [(); MAX_ATTESTATION_TREE_DEPTH as usize];

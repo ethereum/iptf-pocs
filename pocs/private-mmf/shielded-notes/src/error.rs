@@ -30,8 +30,26 @@ pub enum CryptoError {
     PlanMismatch,
     #[error("the registration is for another key")]
     RegistrationKeyMismatch,
+    /// A plan on the path another signer signs: a holder's signer refuses the
+    /// claim path, the claim signer the owner path and registrations.
+    #[error("this signer does not sign that path")]
+    WrongRole,
+    /// An output to an owner value outside the signer's payee list.
+    #[error("the signer's payee list does not include owner {0}")]
+    PayeeNotAllowed(Bytes32),
+    /// A withdrawal to an address outside the signer's payee list.
+    #[error("the signer's payee list does not include address {0}")]
+    RecipientNotAllowed(Bytes32),
+    /// A registration of an `nk` this signer already registered for another
+    /// pool: the owner value would be the same in both, and link the holder.
+    #[error("this nullifier key is already registered for pool {0}")]
+    NullifierKeyReused(Address),
+    /// A signature that is not by the expected key over the digest, or has a
+    /// high `s`, which the circuits refuse.
     #[error("the signature does not verify")]
     BadSignature,
+    #[error(transparent)]
+    Signer(#[from] crate::ports::signer::SignerError),
 }
 
 /// `Ok(false)` from `Prover::verify` means the proof was rejected; `Err` here
@@ -128,6 +146,9 @@ pub enum ActorError {
     NotAttested(Bytes32),
     #[error("note {0} is not known")]
     UnknownNote(Bytes32),
+    /// A hand-out from a note that is not the agent's own.
+    #[error("note {0} is not the agent's own")]
+    NotAgentsNote(Bytes32),
     /// A claim on the seed, the agent's frozen note that keeps `U` above 0.
     #[error("note {0} is the seed, which stays frozen")]
     SeedNote(Bytes32),
@@ -150,7 +171,7 @@ pub enum ActorError {
     PendingRedemption(Bytes32),
     #[error("owner {0} is not registered with the transfer agent")]
     UnknownOwner(Bytes32),
-    /// An investor ID that is empty or one of the agent's reserved names.
+    /// An investor ID that is empty or one of the register's reserved names.
     #[error("investor ID {0:?} is empty or reserved for the transfer agent")]
     InvalidInvestorId(String),
     /// An address holding shares publicly that no investor is registered at:
@@ -183,6 +204,9 @@ pub enum ActorError {
     UnreadableNotes(usize),
     #[error("a transfer spends one or two notes, not {0}")]
     InputCount(usize),
+    /// A withdrawal to the pool itself, which the pool refuses.
+    #[error("a withdrawal cannot pay the pool itself")]
+    RecipientIsPool,
     /// Reconciliation: the register's units total differs from the pool's `U`.
     #[error("the register holds {register} units, the pool {pool}")]
     RegisterMismatch { register: u128, pool: u128 },

@@ -196,6 +196,10 @@ Settles on Ethereum Layer 1, with finality in minutes. Costs must be viable for 
 
 The PoC doesn't implement a migration; it evaluates what a deployed tokenized MMF would spend to transition: contract changes by owner, holder actions, whether reissuance is avoided (in-place upgrades must fit each stack's storage layout), and the cost of the cutover.
 
+### 5.8 Liveness
+
+Each configuration states what holders can do while the transfer agent is not operating, and how operation resumes, including when another agent replaces it. The FCA's proposed guidance for regulated firms that use DeFi ([GC26/7](https://www.fca.org.uk/publications/guidance-consultations/gc26-7-decentralised-finance-guidance), in consultation) covers their operational resilience.
+
 ## 6. Out of Scope (PoC)
 
 - Collateral and lending: locks support it, but the loan, cash leg and liquidation aren't built

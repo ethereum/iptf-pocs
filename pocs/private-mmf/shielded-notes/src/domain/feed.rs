@@ -52,25 +52,18 @@ pub fn open(f: &[Fr; FEED_FIELDS]) -> Option<(Note, LockOpening)> {
     Some((note, terms))
 }
 
-/// A Grumpkin scalar as the circuits take it: two 128-bit limbs. The sender's
-/// `r` is fresh per proof and MUST NOT be reused; the agent's `tk` is long-lived.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct FeedSecret {
-    pub lo: u128,
-    pub hi: u128,
+/// A Grumpkin scalar as the circuits take it: two 128-bit limbs.
+#[derive(Clone, PartialEq, Eq)]
+struct Scalar {
+    lo: u128,
+    hi: u128,
 }
 
-impl std::fmt::Debug for FeedSecret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("FeedSecret(..)")
-    }
-}
-
-impl FeedSecret {
+impl Scalar {
     /// A random non-zero scalar below 2^253, so below Grumpkin's group order
     /// (about 2^254): Barretenberg rejects a larger one when it solves the
     /// circuit, and the circuit rejects 0, whose feed key anyone can compute.
-    pub fn random() -> Self {
+    fn random() -> Self {
         let mut rng = rand::rng();
         loop {
             let s = Self {
@@ -83,13 +76,50 @@ impl FeedSecret {
         }
     }
 
-    fn scalar(&self) -> BigUint {
+    fn value(&self) -> BigUint {
         BigUint::from(self.lo) + (BigUint::from(self.hi) << 128u32)
     }
 
-    /// tpk = tk * G, for the agent's register key.
+    fn public_point(&self) -> Point {
+        GENERATOR.mul(&self.value())
+    }
+}
+
+/// The agent's register key `tk`, long-lived; `tpk = tk * G`.
+pub struct RegisterSecret(Scalar);
+
+impl std::fmt::Debug for RegisterSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RegisterSecret(..)")
+    }
+}
+
+impl RegisterSecret {
+    pub fn random() -> Self {
+        Self(Scalar::random())
+    }
+
+    /// tpk = tk * G
     pub fn public_point(&self) -> Point {
-        GENERATOR.mul(&self.scalar())
+        self.0.public_point()
+    }
+}
+
+/// The sender's `r`, which the witness carries. Only `derive` makes one, fresh
+/// in the call that uses it, so no `r` derives two feed keys.
+#[derive(Clone)]
+pub struct FeedSecret(Scalar);
+
+impl std::fmt::Debug for FeedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FeedSecret(..)")
+    }
+}
+
+impl FeedSecret {
+    /// The two limbs, for a prover to render the witness.
+    pub fn limbs(&self) -> (u128, u128) {
+        (self.0.lo, self.0.hi)
     }
 }
 
@@ -97,11 +127,16 @@ fn key_of(shared: &Point) -> Fr {
     poseidon3(*crate::FEED_TAG, shared.x, shared.y)
 }
 
-/// The sender's side: R = r * G and k = Poseidon1(FEED_TAG, rt.x, rt.y), rt = r * tpk.
-pub fn derive(r: &FeedSecret, register_key: &Point) -> (Point, Fr) {
-    let big_r = r.public_point();
-    let rt = register_key.mul(&r.scalar());
-    (big_r, key_of(&rt))
+/// The sender's side, with a fresh `r`: R = r * G and
+/// k = Poseidon1(FEED_TAG, rt.x, rt.y), rt = r * tpk.
+pub fn derive(register_key: &Point) -> (Point, Fr, FeedSecret) {
+    derive_with(FeedSecret(Scalar::random()), register_key)
+}
+
+fn derive_with(r: FeedSecret, register_key: &Point) -> (Point, Fr, FeedSecret) {
+    let big_r = r.0.public_point();
+    let rt = register_key.mul(&r.0.value());
+    (big_r, key_of(&rt), r)
 }
 
 /// ct[j][i] = f_i + Poseidon1(k, 8 * j + i), for output j's feed fields f.
@@ -115,12 +150,12 @@ pub fn encrypt(k: Fr, fields: &[Fr; FEED_FIELDS], j: usize) -> [Fr; FEED_FIELDS]
 
 /// The agent's side: rt = tk * R, then subtract the keystream.
 pub fn decrypt(
-    tk: &FeedSecret,
+    tk: &RegisterSecret,
     feed_r: &Point,
     ct: &[Fr; FEED_FIELDS],
     j: usize,
 ) -> [Fr; FEED_FIELDS] {
-    let k = key_of(&feed_r.mul(&tk.scalar()));
+    let k = key_of(&feed_r.mul(&tk.0.value()));
     let mut f = [Fr::from(0u64); FEED_FIELDS];
     for i in 0..FEED_FIELDS {
         f[i] = ct[i] - poseidon2(k, Fr::from((FEED_FIELDS * j + i) as u64));
@@ -137,14 +172,27 @@ mod tests {
         format!("0x{}", hex::encode(fr_to_be_bytes(&fr)))
     }
 
+    /// The parity vectors' keys, as limbs (lo, hi): tk = (0x7777, 0x1) and
+    /// r = (0x1234, 0x5678).
+    fn parity_tpk() -> Point {
+        RegisterSecret(Scalar {
+            lo: 0x7777,
+            hi: 0x1,
+        })
+        .public_point()
+    }
+
+    fn parity_r() -> FeedSecret {
+        FeedSecret(Scalar {
+            lo: 0x1234,
+            hi: 0x5678,
+        })
+    }
+
     /// Values the circuits' `test_parity_vectors` also pins.
     #[test]
     fn derivation_matches_noir() {
-        let tpk = FeedSecret {
-            lo: 0x7777,
-            hi: 0x1,
-        }
-        .public_point();
+        let tpk = parity_tpk();
         assert_eq!(
             hex_of(tpk.x),
             "0x24764a9bca6028e77d08ce48769e78b267310826a15569a651751d602100f3bb"
@@ -153,13 +201,7 @@ mod tests {
             hex_of(tpk.y),
             "0x003d802df0f7a2702bf102dfd5e0e87e7d9182c73f98273fa79fa17d27324c61"
         );
-        let (big_r, k) = derive(
-            &FeedSecret {
-                lo: 0x1234,
-                hi: 0x5678,
-            },
-            &tpk,
-        );
+        let (big_r, k, _) = derive_with(parity_r(), &tpk);
         assert_eq!(
             hex_of(big_r.x),
             "0x0640d0c6d4e4c4a7a1ca6810a1d70fd450c1ae737df2ed707ad5e3be60493034"
@@ -180,18 +222,7 @@ mod tests {
     /// made on both sides at once would leave every round-trip test passing.
     #[test]
     fn a_two_output_feed_matches_noir() {
-        let tpk = FeedSecret {
-            lo: 0x7777,
-            hi: 0x1,
-        }
-        .public_point();
-        let (_, k) = derive(
-            &FeedSecret {
-                lo: 0x1234,
-                hi: 0x5678,
-            },
-            &tpk,
-        );
+        let (_, k, _) = derive_with(parity_r(), &parity_tpk());
         let hold = LockOpening::hold(400);
         let held = Note {
             token: Fr::from(1u64),
@@ -217,7 +248,7 @@ mod tests {
 
     #[test]
     fn agent_decrypts_what_the_sender_encrypts() {
-        let tk = FeedSecret::random();
+        let tk = RegisterSecret::random();
         let terms = LockOpening::hold(400);
         let note = Note {
             token: Fr::from(1u64),
@@ -226,9 +257,12 @@ mod tests {
             salt: Fr::from(4u64),
             lock: terms.value(),
         };
-        let (big_r, k) = derive(&FeedSecret::random(), &tk.public_point());
+        let (big_r, k, _) = derive(&tk.public_point());
         let ct = encrypt(k, &fields(&note, &terms), 1);
         assert_eq!(open(&decrypt(&tk, &big_r, &ct, 1)), Some((note, terms)));
-        assert_eq!(open(&decrypt(&FeedSecret::random(), &big_r, &ct, 1)), None);
+        assert_eq!(
+            open(&decrypt(&RegisterSecret::random(), &big_r, &ct, 1)),
+            None
+        );
     }
 }

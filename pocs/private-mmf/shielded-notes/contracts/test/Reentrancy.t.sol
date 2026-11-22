@@ -27,8 +27,8 @@ contract ReentrancyTest is Test {
     MockCompositeVerifier public verifier;
 
     uint256 constant EPOCH_SECONDS = 86400;
-    uint256 constant GX = 1;
-    uint256 constant GY = 17631683881184975370165255887551781615748388533673675138860;
+    uint256 constant GX = GRUMPKIN_GX;
+    uint256 constant GY = GRUMPKIN_GY;
 
     address public alice = address(0xA11CE);
     address public agent = address(0xA6E7);

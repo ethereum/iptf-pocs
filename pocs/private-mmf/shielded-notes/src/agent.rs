@@ -31,19 +31,20 @@ use crate::{
         SpendRecord,
     },
     domain::{
+        custody::CustodySigner,
         feed::{
             self,
-            FeedSecret,
+            RegisterSecret,
         },
         grumpkin::Point,
         keys::{
             NullifierKey,
-            OwnerKeys,
-            PlanSigner,
             PublicSpendKey,
             Registration,
             SpendKey,
+            ViewingKey,
             ViewingPubkey,
+            WalletKeys,
             owner_value,
         },
         note::{
@@ -51,10 +52,12 @@ use crate::{
             LockOpening,
             Note,
         },
+        plan::Plan,
         random_fr,
         witness::DepositWitness,
     },
     error::ActorError,
+    ports::signer::DigestSigner,
     poseidon::fr_to_be_bytes,
     types::{
         Address,
@@ -64,9 +67,11 @@ use crate::{
         BuiltTransfer,
         Output,
         OwnedNote,
+        PendingTransfer,
         TransferSpec,
         Wallet,
         build_transfer,
+        prepare_transfer,
     },
 };
 
@@ -134,15 +139,20 @@ pub const AGENT_ID: &str = "transfer-agent";
 /// in the register as such.
 pub const PADDING_ID: &str = "transfer-agent-padding";
 
+/// The name positions and the register hash give notes whose owner value the
+/// agent does not know.
+pub const UNKNOWN_ID: &str = "unknown";
+
 /// A verified investor's pseudonymous ID (SPEC, Onboarding, step 1). An empty
-/// ID and the agent's two reserved names are refused: an investor recorded
-/// under one would count as the agent's, outside every cap.
+/// ID and the register's three reserved names are refused: an investor
+/// recorded under the agent's would count as the agent's, outside every cap,
+/// and one under `unknown` would merge with the notes of unknown owners.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InvestorId(String);
 
 impl InvestorId {
     pub fn new(id: &str) -> Result<Self, ActorError> {
-        if id.is_empty() || id == AGENT_ID || id == PADDING_ID {
+        if id.is_empty() || id == AGENT_ID || id == PADDING_ID || id == UNKNOWN_ID {
             return Err(ActorError::InvalidInvestorId(id.to_string()));
         }
         Ok(Self(id.to_string()))
@@ -197,7 +207,7 @@ impl Holder {
 pub struct RegisterEntry {
     pub note: Note,
     /// The lock terms, also read from the feed; all zero for an unlocked note.
-    pub opening: LockOpening,
+    pub lock_terms: LockOpening,
     pub commitment: Fr,
     pub leaf_index: usize,
     /// Whom it belongs to, or `None` for an owner value the agent does not know.
@@ -239,12 +249,12 @@ pub struct Redemption {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimRecord {
     pub target: Fr,
-    pub outputs: [Fr; 2],
+    pub output_commitments: [Fr; 2],
 }
 
 /// The public half of a register-key rotation: what `setRegisterKey` takes,
 /// and what `commit_register_key` files once the pool has it. The `tk` stays
-/// in the agent (`prepared_register_keys`), so after a restart the operator
+/// in the agent's keyring, so after a restart the operator
 /// rebuilds this from the pool's key and version. Until the commit, the agent
 /// proves under its current key; `read_feed` already reads notes under the
 /// prepared one.
@@ -252,6 +262,119 @@ pub struct ClaimRecord {
 pub struct RegisterKeyRotation {
     pub version: u64,
     pub public_key: Point,
+}
+
+/// The agent's register keys (SPEC, Key Model, and Governance and Key
+/// Rotation): `tk` by version, 0 from deployment and one more per rotation, the
+/// old ones kept to read the notes created under them; and the keys a rotation
+/// prepared that no commit has filed yet. If the agent stops between the pool
+/// taking a key and the commit, the prepared key is the only one that reads the
+/// notes created under it, so a production agent persists the whole keyring,
+/// prepared keys included, before sending `setRegisterKey`. The PoC keeps it in
+/// memory and has no export (README, Limitations). The keys stay inside; only
+/// their public halves leave.
+pub struct RegisterKeyring {
+    committed: BTreeMap<u64, RegisterSecret>,
+    prepared: Vec<(u64, RegisterSecret)>,
+}
+
+impl RegisterKeyring {
+    fn new() -> Self {
+        Self {
+            committed: BTreeMap::from([(0, RegisterSecret::random())]),
+            prepared: Vec::new(),
+        }
+    }
+
+    fn current(&self) -> (u64, &RegisterSecret) {
+        let (version, tk) = self
+            .committed
+            .last_key_value()
+            .expect("version 0 is set at construction and never removed");
+        (*version, tk)
+    }
+
+    /// The current `tpk`, which the pool stores.
+    pub fn public_key(&self) -> Point {
+        self.current().1.public_point()
+    }
+
+    fn prepare(&mut self) -> RegisterKeyRotation {
+        let secret = RegisterSecret::random();
+        let rotation = RegisterKeyRotation {
+            version: self.current().0 + 1,
+            public_key: secret.public_point(),
+        };
+        self.prepared.push((rotation.version, secret));
+        rotation
+    }
+
+    fn commit(&mut self, rotation: RegisterKeyRotation) -> Result<(), ActorError> {
+        if rotation.version != self.current().0 + 1 {
+            return Err(ActorError::StaleRotation(rotation.version));
+        }
+        let i = self
+            .prepared
+            .iter()
+            .position(|(version, tk)| {
+                *version == rotation.version && tk.public_point() == rotation.public_key
+            })
+            .ok_or(ActorError::UnpreparedRotation(rotation.version))?;
+        let (_, secret) = self.prepared.remove(i);
+        self.committed.insert(rotation.version, secret);
+        self.prepared
+            .retain(|(version, _)| *version > rotation.version);
+        Ok(())
+    }
+
+    /// The keys that may read a note created under `version`: its committed
+    /// key, or for a version with none yet, the prepared ones.
+    fn keys_for(&self, version: u64) -> Vec<&RegisterSecret> {
+        match self.committed.get(&version) {
+            Some(tk) => vec![tk],
+            None => self
+                .prepared
+                .iter()
+                .filter(|(v, _)| *v == version)
+                .map(|(_, tk)| tk)
+                .collect(),
+        }
+    }
+}
+
+/// A claim built and waiting for the claim signer (SPEC, Claims): the plan and
+/// output openings the signer checks, and for the approval behind it, the
+/// note claimed, the action and the outputs' lock terms, for as long as the
+/// approval takes. `TransferAgent::finish_claim` completes it, and can be
+/// called again with it if it fails.
+pub struct PendingClaim {
+    target: Fr,
+    action: ClaimAction,
+    transfer: PendingTransfer,
+}
+
+impl PendingClaim {
+    pub fn plan(&self) -> &Plan {
+        &self.transfer.plan
+    }
+
+    pub fn outputs(&self) -> &[Note; 2] {
+        &self.transfer.outputs
+    }
+
+    /// The commitment of the note claimed.
+    pub fn target(&self) -> Fr {
+        self.target
+    }
+
+    pub fn action(&self) -> &ClaimAction {
+        &self.action
+    }
+
+    /// The outputs' lock terms, whose hashes the notes carry as `lock`.
+    pub fn lock_terms(&self) -> &[LockOpening; 2] {
+        self.transfer.output_locks()
+    }
 }
 
 /// A note `read_feed` could not read: no register key of its version opens its
@@ -278,23 +401,18 @@ pub struct Reconciliation {
 pub struct TransferAgent {
     /// The agent's own owner value, which holds issuance and redemption notes.
     pub wallet: Wallet,
-    /// The spend key of that owner value, apart from the wallet as for any
-    /// holder; in production it sits in the agent's HSM, like the claim key.
-    pub signer: SpendKey,
-    pub claim_key: SpendKey,
-    /// The register keys by version: 0 is the key set at deployment, and each
-    /// rotation adds the next. Old keys stay, to read the notes created under them.
-    pub register_keys: BTreeMap<u64, FeedSecret>,
-    /// Keys `new_register_key` prepared and no commit has filed yet, by
-    /// version. The operator persists them with the rest of the agent's state
-    /// before sending `setRegisterKey`: if the agent stops between the pool
-    /// taking a key and the commit, the prepared key is the only one that
-    /// reads the notes created under it.
-    pub prepared_register_keys: Vec<(u64, FeedSecret)>,
+    /// The custody signer of that owner value, apart from the wallet as for
+    /// any holder; its key belongs in the agent's HSM, like the claim key.
+    signer: CustodySigner,
+    /// The claim signer: claim-path plans only.
+    claim_key: CustodySigner,
+    register_keys: RegisterKeyring,
     /// The notes the last `read_feed` could not read. Reconciliation fails
     /// while there are any.
     pub unreadable_notes: Vec<UnreadableNote>,
-    pub investors: BTreeMap<Bytes32, InvestorRecord>,
+    /// Every owner value the agent knows, with its `nk`: the agent's own
+    /// secret store, read through `holder_of` and the register.
+    investors: BTreeMap<Bytes32, InvestorRecord>,
     pub register: Vec<RegisterEntry>,
     /// The cap on investors (SPEC, Onboarding, step 3); `None` for no cap.
     pub max_investors: Option<usize>,
@@ -306,9 +424,10 @@ pub struct TransferAgent {
     /// Public holders' addresses, mapped to investor IDs, so an investor that
     /// holds shares publicly counts toward the cap like one that holds notes.
     pub public_holders: HashMap<Address, InvestorId>,
-    /// The keys of the padding owner values in attestation batches, which the
-    /// agent holds so that units sent to one can still be claimed.
-    pub padding: Vec<OwnerKeys>,
+    /// The padding owner values in attestation batches. Their records hold
+    /// `pk`, `nk` and `vpk`, so units sent to one can still be claimed; their
+    /// `sk` and `vk` are never kept.
+    pub padding: Vec<Fr>,
     /// The epoch the attestation periods count from: the first batch's, the
     /// seed's.
     pub period_start: Option<u64>,
@@ -329,7 +448,7 @@ pub struct TransferAgent {
     pub seed_deposit: Option<Fr>,
     /// The secret each checkpoint's salt derives from, kept like `tk`, so the
     /// agent can open any day's register hash to an auditor.
-    pub register_salt_key: B256,
+    register_salt_key: B256,
 }
 
 impl Default for TransferAgent {
@@ -339,14 +458,26 @@ impl Default for TransferAgent {
 }
 
 impl TransferAgent {
+    /// An agent with software keys for its own owner value and its claims, for
+    /// tests and local runs. In production both sit in an HSM: `with_keys`.
     pub fn new() -> Self {
-        let (signer, keys) = OwnerKeys::random().split();
+        Self::with_keys(SpendKey::random(), SpendKey::random())
+    }
+
+    /// An agent whose own owner value is `own_key`'s, and whose claims
+    /// `claim_key` signs: keys the operator holds, an HSM's included, each
+    /// behind the custody policy in its role. The agent makes its own `nk`,
+    /// viewing key, register key and checkpoint salt key, fresh each time: the
+    /// PoC cannot restore an agent's state (README, Limitations).
+    pub fn with_keys(
+        own_key: impl DigestSigner + 'static,
+        claim_key: impl DigestSigner + 'static,
+    ) -> Self {
         Self {
-            wallet: Wallet::new(keys),
-            signer,
-            claim_key: SpendKey::random(),
-            register_keys: BTreeMap::from([(0, FeedSecret::random())]),
-            prepared_register_keys: Vec::new(),
+            wallet: Wallet::new(WalletKeys::generate(own_key.public_key())),
+            signer: CustodySigner::owner(own_key),
+            claim_key: CustodySigner::claim(claim_key),
+            register_keys: RegisterKeyring::new(),
             unreadable_notes: Vec::new(),
             investors: BTreeMap::new(),
             register: Vec::new(),
@@ -373,36 +504,23 @@ impl TransferAgent {
         self.claim_key.public_key().key_hash()
     }
 
+    /// The agent's own custody signer, for its deposits and withdrawals.
+    pub fn signer(&self) -> &CustodySigner {
+        &self.signer
+    }
+
     /// The current register key `tpk`, stored in the pool.
     pub fn register_public_key(&self) -> Point {
-        self.register_keys
-            .last_key_value()
-            .expect("version 0 is set at construction and never removed")
-            .1
-            .public_point()
+        self.register_keys.public_key()
     }
 
-    fn next_register_key_version(&self) -> u64 {
-        self.register_keys
-            .last_key_value()
-            .expect("version 0 is set at construction and never removed")
-            .0
-            + 1
-    }
-
-    /// A rotation (SPEC, Governance and Key Rotation): a fresh `tk` and the
-    /// next version, for `setRegisterKey`. The key is also kept in
-    /// `prepared_register_keys`, which the operator persists before sending
-    /// the call. The current key stays until `commit_register_key`, so a
-    /// rotation the pool refuses leaves the agent proving as it was.
+    /// A rotation (SPEC, Governance and Key Rotation): a fresh `tk` for the
+    /// next version, kept in the keyring as prepared, and its public half for
+    /// `setRegisterKey`, which a production agent sends only once it has
+    /// persisted the keyring. The current key stays until `commit_register_key`, so a rotation
+    /// the pool refuses leaves the agent proving as it was.
     pub fn new_register_key(&mut self) -> RegisterKeyRotation {
-        let secret = FeedSecret::random();
-        let version = self.next_register_key_version();
-        self.prepared_register_keys.push((version, secret));
-        RegisterKeyRotation {
-            version,
-            public_key: secret.public_point(),
-        }
+        self.register_keys.prepare()
     }
 
     /// Keeps a rotation's key, alongside the old ones, once the pool has it,
@@ -411,20 +529,7 @@ impl TransferAgent {
         &mut self,
         rotation: RegisterKeyRotation,
     ) -> Result<(), ActorError> {
-        if rotation.version != self.next_register_key_version() {
-            return Err(ActorError::StaleRotation(rotation.version));
-        }
-        let (_, secret) = *self
-            .prepared_register_keys
-            .iter()
-            .find(|(version, tk)| {
-                *version == rotation.version && tk.public_point() == rotation.public_key
-            })
-            .ok_or(ActorError::UnpreparedRotation(rotation.version))?;
-        self.register_keys.insert(rotation.version, secret);
-        self.prepared_register_keys
-            .retain(|(version, _)| *version > rotation.version);
-        Ok(())
+        self.register_keys.commit(rotation)
     }
 
     /// The next attestation batch (SPEC, Onboarding, steps 3 to 5). It takes
@@ -510,19 +615,18 @@ impl TransferAgent {
     }
 
     /// `n` new padding values, recorded under `PADDING_ID`. The agent holds
-    /// their keys, so units sent to one can still be frozen, seized or
-    /// redeemed.
+    /// their `pk` and `nk`, so units sent to one can still be frozen, seized or
+    /// redeemed through the claim path.
     fn fresh_padding(&mut self, n: usize) -> Vec<Fr> {
         (0..n)
             .map(|_| {
-                let keys = OwnerKeys::random();
                 let owner = self.record_owner(
                     Holder::Padding,
-                    keys.spend.public_key(),
-                    keys.nk,
-                    keys.view.public_key(),
+                    SpendKey::random().public_key(),
+                    NullifierKey::random(),
+                    ViewingKey::random().public_key(),
                 );
-                self.padding.push(keys);
+                self.padding.push(owner);
                 owner
             })
             .collect()
@@ -656,16 +760,7 @@ impl TransferAgent {
             }
             // A version with no committed key may be one the pool took before
             // the agent committed it: a prepared key reads it.
-            let keys: Vec<&FeedSecret> = match self.register_keys.get(&record.key_version)
-            {
-                Some(tk) => vec![tk],
-                None => self
-                    .prepared_register_keys
-                    .iter()
-                    .filter(|(version, _)| *version == record.key_version)
-                    .map(|(_, tk)| tk)
-                    .collect(),
-            };
+            let keys = self.register_keys.keys_for(record.key_version);
             // The circuit binds the feed to the commitment, so only the wrong
             // key fails to open it.
             let opened = keys.into_iter().find_map(|tk| {
@@ -674,7 +769,7 @@ impl TransferAgent {
                 feed::open(&fields)
                     .filter(|(note, _)| note.commitment() == record.commitment)
             });
-            let Some((note, opening)) = opened else {
+            let Some((note, lock_terms)) = opened else {
                 self.unreadable_notes.push(UnreadableNote {
                     commitment: record.commitment,
                     key_version: record.key_version,
@@ -683,7 +778,7 @@ impl TransferAgent {
             };
             self.register.push(RegisterEntry {
                 note,
-                opening,
+                lock_terms,
                 commitment: record.commitment,
                 leaf_index: record.leaf_index,
                 holder: self.holder_of(note.owner),
@@ -700,7 +795,7 @@ impl TransferAgent {
             {
                 self.wallet.notes.push(OwnedNote {
                     note,
-                    opening,
+                    lock_terms,
                     commitment: record.commitment,
                     leaf_index: record.leaf_index,
                     spent: false,
@@ -736,7 +831,11 @@ impl TransferAgent {
             .into_iter()
             .zip(targets_spent)
         {
-            if view.spends.iter().any(|s| s.outputs == claim.outputs) {
+            if view
+                .spends
+                .iter()
+                .any(|s| s.output_commitments == claim.output_commitments)
+            {
                 self.claims.push(claim);
             } else if !target_spent {
                 still_pending.push(claim);
@@ -755,7 +854,7 @@ impl TransferAgent {
             .iter()
             .filter(|e| !e.spent && e.note.units > 0)
         {
-            let holder = e.holder.as_ref().map_or("unknown", Holder::as_str);
+            let holder = e.holder.as_ref().map_or(UNKNOWN_ID, Holder::as_str);
             *out.entry(holder.to_string()).or_insert(0) += e.note.units;
         }
         out
@@ -937,7 +1036,7 @@ impl TransferAgent {
             self.claims
                 .iter()
                 .chain(&self.pending_claims)
-                .any(|c| s.outputs == c.outputs)
+                .any(|c| s.output_commitments == c.output_commitments)
         };
         let mut out = Vec::new();
         for spend in view.spends.iter().filter(|s| !is_claim(s)) {
@@ -952,7 +1051,7 @@ impl TransferAgent {
             let Some(investor_id) = redeemer else {
                 continue;
             };
-            for c in &spend.outputs {
+            for c in &spend.output_commitments {
                 let processed = view
                     .nullifiers
                     .contains(&note::nullifier(*c, &self.wallet.keys.nk));
@@ -986,7 +1085,8 @@ impl TransferAgent {
             .collect()
     }
 
-    /// A claim-path transfer on one note in the register (SPEC, Claims).
+    /// A claim-path transfer on one note in the register (SPEC, Claims),
+    /// prepared, signed by the claim signer and finished at once.
     pub fn claim(
         &mut self,
         view: &ChainView,
@@ -994,13 +1094,50 @@ impl TransferAgent {
         target: Fr,
         action: ClaimAction,
     ) -> Result<BuiltTransfer, ActorError> {
+        let pending = self.prepare_claim(env, target, action)?;
+        let signature = self
+            .claim_key
+            .sign_plan(pending.plan(), pending.outputs())?;
+        self.finish_claim(&pending, signature, view, env)
+    }
+
+    /// A claim's first step: the plan and output openings for the claim
+    /// signer, which may take as long as its approval does. `finish_claim`
+    /// completes it with the signature.
+    pub fn prepare_claim(
+        &self,
+        env: &PoolEnv,
+        target: Fr,
+        action: ClaimAction,
+    ) -> Result<PendingClaim, ActorError> {
         // The seed stays frozen for good (SPEC, Deployment Parameters): no
         // claim may release, hold, move or re-freeze it, and its one freeze is
         // `freeze_seed`'s. This is a rule of the agent, not of the pool.
         if self.is_seed(target) {
             return Err(ActorError::SeedNote(Bytes32::from(target)));
         }
-        self.build_claim(view, env, target, action)
+        self.prepare_any_claim(env, target, action)
+    }
+
+    /// A claim's last step: the witness, with the claim signer's signature over
+    /// the pending claim's plan, from the chain as it is now; and the claim's
+    /// record, pending until its outputs appear. It borrows the claim, so a
+    /// failure, a stale view or a missing attestation, leaves it and its
+    /// signature to retry with; a signature that does not verify fails before
+    /// any record is kept.
+    pub fn finish_claim(
+        &mut self,
+        claim: &PendingClaim,
+        signature: [u8; 64],
+        view: &ChainView,
+        env: &PoolEnv,
+    ) -> Result<BuiltTransfer, ActorError> {
+        let built = claim.transfer.clone().finish(signature, view, env)?;
+        self.pending_claims.push(ClaimRecord {
+            target: claim.target,
+            output_commitments: built.witness.commitments_out,
+        });
+        Ok(built)
     }
 
     /// The seed's deposit (SPEC, Deployment Parameters): `units`, one share,
@@ -1042,7 +1179,11 @@ impl TransferAgent {
         env: &PoolEnv,
     ) -> Result<BuiltTransfer, ActorError> {
         let deposit = self.seed_deposit.ok_or(ActorError::NoSeed)?;
-        self.build_claim(view, env, deposit, ClaimAction::Freeze)
+        let pending = self.prepare_any_claim(env, deposit, ClaimAction::Freeze)?;
+        let signature = self
+            .claim_key
+            .sign_plan(pending.plan(), pending.outputs())?;
+        self.finish_claim(&pending, signature, view, env)
     }
 
     /// Whether `commitment` is the seed: its deposit's note, or the note its
@@ -1056,16 +1197,15 @@ impl TransferAgent {
                 .pending_claims
                 .iter()
                 .chain(&self.claims)
-                .any(|c| c.target == deposit && c.outputs[0] == commitment)
+                .any(|c| c.target == deposit && c.output_commitments[0] == commitment)
     }
 
-    fn build_claim(
-        &mut self,
-        view: &ChainView,
+    fn prepare_any_claim(
+        &self,
         env: &PoolEnv,
         target: Fr,
         action: ClaimAction,
-    ) -> Result<BuiltTransfer, ActorError> {
+    ) -> Result<PendingClaim, ActorError> {
         let entry = self
             .register
             .iter()
@@ -1089,18 +1229,18 @@ impl TransferAgent {
         };
         let input = OwnedNote {
             note: entry.note,
-            opening: entry.opening,
+            lock_terms: entry.lock_terms,
             commitment: entry.commitment,
             leaf_index: entry.leaf_index,
             spent: false,
         };
-        let same_owner = |units, opening| Output {
+        let same_owner = |units, lock_terms| Output {
             owner: entry.note.owner,
             units,
-            opening,
+            lock_terms,
             vpk: record.vpk.clone(),
         };
-        let outputs = match action {
+        let outputs = match action.clone() {
             ClaimAction::Freeze => [
                 same_owner(entry.note.units, LockOpening::freeze()),
                 same_owner(0, LockOpening::NONE),
@@ -1117,13 +1257,13 @@ impl TransferAgent {
                 Output {
                     owner: to,
                     units: entry.note.units,
-                    opening: LockOpening::NONE,
+                    lock_terms: LockOpening::NONE,
                     vpk: to_vpk,
                 },
                 same_owner(0, LockOpening::NONE),
             ],
         };
-        let built = build_transfer(
+        let transfer = prepare_transfer(
             TransferSpec {
                 claim: true,
                 owner_key: record.pk,
@@ -1132,15 +1272,13 @@ impl TransferAgent {
                 inputs: vec![input],
                 outputs,
             },
-            &self.claim_key,
-            view,
             env,
         )?;
-        self.pending_claims.push(ClaimRecord {
+        Ok(PendingClaim {
             target,
-            outputs: built.witness.commitments_out,
-        });
-        Ok(built)
+            action,
+            transfer,
+        })
     }
 
     /// The hand-out tree for the day's `orders` (SPEC, Subscription, step 3),
@@ -1154,13 +1292,13 @@ impl TransferAgent {
         let order = |o: &HandOutOrder| Output {
             owner: o.owner,
             units: o.units,
-            opening: o.hold_until.map_or(LockOpening::NONE, LockOpening::hold),
+            lock_terms: o.hold_until.map_or(LockOpening::NONE, LockOpening::hold),
             vpk: o.vpk.clone(),
         };
         let agents = |units| Output {
             owner: self.owner(),
             units,
-            opening: LockOpening::NONE,
+            lock_terms: LockOpening::NONE,
             vpk: self.wallet.vpk(),
         };
         let mut plan = Vec::new();
@@ -1209,7 +1347,7 @@ impl TransferAgent {
         outputs: [Output; 2],
     ) -> Result<BuiltTransfer, ActorError> {
         if source.note.owner != self.owner() {
-            return Err(ActorError::UnknownNote(Bytes32::from(source.commitment)));
+            return Err(ActorError::NotAgentsNote(Bytes32::from(source.commitment)));
         }
         // The seed, before or after its freeze, never pays a hand-out. Nor
         // does any other locked note: the claim path a held order takes skips
@@ -1231,8 +1369,8 @@ impl TransferAgent {
                 source.commitment,
             )));
         }
-        let claim = outputs.iter().any(|o| o.opening != LockOpening::NONE);
-        let signer: &dyn PlanSigner = if claim { &self.claim_key } else { &self.signer };
+        let claim = outputs.iter().any(|o| o.lock_terms != LockOpening::NONE);
+        let signer = if claim { &self.claim_key } else { &self.signer };
         build_transfer(
             TransferSpec {
                 claim,
@@ -1290,11 +1428,6 @@ fn period_expiry(start: u64, epoch: u64) -> u64 {
     (start + (period + 1) * ATTESTATION_PERIOD) * EPOCH_SECONDS
 }
 
-/// The register hash as a hex string, for logs.
-pub fn short(f: Fr) -> String {
-    hex::encode(&fr_to_be_bytes(&f)[..4])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1306,8 +1439,11 @@ mod tests {
         },
         domain::{
             feed::FEED_FIELDS,
+            keys::OwnerKeys,
             random_fr,
+            tree::LeanTree,
         },
+        error::CryptoError,
     };
 
     fn env() -> PoolEnv {
@@ -1315,7 +1451,7 @@ mod tests {
             chain_id: 31337,
             pool: Address::from([1; 20]),
             token: Address::from([2; 20]),
-            register_key: FeedSecret::random().public_point(),
+            register_key: RegisterSecret::random().public_point(),
             claim_key_hash: Fr::from(0u64),
             min_accepted_generation: 0,
             epoch: 100,
@@ -1360,7 +1496,7 @@ mod tests {
                 salt: random_fr(),
                 lock: Fr::from(0u64),
             },
-            opening: LockOpening::NONE,
+            lock_terms: LockOpening::NONE,
             commitment: random_fr(),
             leaf_index: agent.register.len(),
             holder: agent.holder_of(owner),
@@ -1446,9 +1582,9 @@ mod tests {
         ));
     }
 
-    /// Council 1, C17: the same register hashes differently each epoch and
-    /// for each agent, so a guessed register cannot be confirmed from the
-    /// public hash without that day's salt.
+    /// The same register hashes differently each epoch and for each agent, so
+    /// a guessed register cannot be confirmed from the public hash without that
+    /// day's salt.
     #[test]
     fn the_register_hash_is_salted_per_epoch() {
         let mut agent = TransferAgent::new();
@@ -1470,6 +1606,7 @@ mod tests {
         let mut agent = TransferAgent::new();
         let env = env();
         let (signer, keys) = OwnerKeys::random().split();
+        let signer = CustodySigner::owner(signer);
         let wallet = Wallet::new(keys);
         let registration = wallet.registration(&env, "INV-ALICE");
         let signature = signer.sign_registration(&registration).unwrap();
@@ -1480,7 +1617,7 @@ mod tests {
         ));
 
         agent.verify_investor("INV-ALICE", "J1").unwrap();
-        let other = SpendKey::random();
+        let other = CustodySigner::owner(SpendKey::random());
         let not_hers = other
             .sign_registration(&Registration {
                 pk: other.public_key(),
@@ -1577,9 +1714,9 @@ mod tests {
         );
     }
 
-    /// Council 2, C26: a claim is recorded by its outputs, as pending until
-    /// they appear on-chain. If the holder spends the target first, the claim
-    /// is dropped and the holder's spend is not mistaken for it.
+    /// A claim is recorded by its outputs, as pending until they appear
+    /// on-chain. If the holder spends the target first, the claim is dropped
+    /// and the holder's spend is not mistaken for it.
     #[test]
     fn a_claim_is_recorded_once_mined_and_dropped_if_the_holder_spends_first() {
         let mut agent = TransferAgent::new();
@@ -1590,11 +1727,11 @@ mod tests {
             (agent.register[0].commitment, agent.register[1].commitment);
         let mined = ClaimRecord {
             target: first,
-            outputs: [random_fr(), random_fr()],
+            output_commitments: [random_fr(), random_fr()],
         };
         let lost = ClaimRecord {
             target: second,
-            outputs: [random_fr(), random_fr()],
+            output_commitments: [random_fr(), random_fr()],
         };
         agent.pending_claims = vec![mined.clone(), lost.clone()];
 
@@ -1605,10 +1742,10 @@ mod tests {
         let nk = agent.investors[&Bytes32::from(alice)].nk;
         let spend = |target: Fr, outputs: [Fr; 2]| SpendRecord {
             nullifiers: vec![note::nullifier(target, &nk), random_fr()],
-            outputs: outputs.to_vec(),
+            output_commitments: outputs.to_vec(),
             withdrawn_units: None,
         };
-        view.spends.push(spend(first, mined.outputs));
+        view.spends.push(spend(first, mined.output_commitments));
         view.spends.push(spend(second, [random_fr(), random_fr()]));
         view.nullifiers
             .extend(view.spends.iter().flat_map(|s| s.nullifiers.clone()));
@@ -1620,8 +1757,8 @@ mod tests {
         );
     }
 
-    /// Council 2, C44: a rotation changes nothing until it is committed, so
-    /// one the pool refuses leaves the agent on its current key.
+    /// A rotation changes nothing until it is committed, so one the pool
+    /// refuses leaves the agent on its current key.
     #[test]
     fn a_register_key_rotation_takes_effect_when_committed() {
         let mut agent = TransferAgent::new();
@@ -1676,7 +1813,7 @@ mod tests {
             salt: random_fr(),
             lock: Fr::from(0u64),
         };
-        let (feed_r, k) = feed::derive(&FeedSecret::random(), tpk);
+        let (feed_r, k, _) = feed::derive(tpk);
         NoteRecord {
             commitment: note.commitment(),
             leaf_index: 0,
@@ -1698,7 +1835,7 @@ mod tests {
             commitment: random_fr(),
             leaf_index: 0,
             output: 0,
-            feed_r: FeedSecret::random().public_point(),
+            feed_r: RegisterSecret::random().public_point(),
             feed_ct: [Fr::from(0u64); FEED_FIELDS],
             payload: vec![],
             key_version: 1,
@@ -1734,12 +1871,13 @@ mod tests {
         assert_eq!(agent.unreadable_notes.len(), 1);
     }
 
-    /// The pool takes a rotation's key and the agent stops before committing
-    /// it. Restarted from its persisted state, the agent reads the notes made
-    /// under the new key with the prepared one, the pool's key and version
-    /// rebuild the rotation, and the commit files the key the pool holds.
+    /// The pool takes a rotation's key before the agent commits it: the agent
+    /// reads the notes made under the new key with the prepared one, the
+    /// pool's key and version rebuild the rotation, and the commit files the
+    /// key the pool holds. Surviving a restart in between also needs the
+    /// keyring persisted, which the PoC does not do (README, Limitations).
     #[test]
-    fn a_stop_between_a_rotation_and_its_commit_loses_no_note() {
+    fn notes_under_a_rotation_not_yet_committed_stay_readable() {
         let mut agent = TransferAgent::new();
         let refused = agent.new_register_key();
         let taken = agent.new_register_key();
@@ -1758,7 +1896,7 @@ mod tests {
         };
         agent.commit_register_key(from_the_pool).unwrap();
         assert_eq!(agent.register_public_key(), taken.public_key);
-        assert!(agent.prepared_register_keys.is_empty());
+        assert!(agent.register_keys.prepared.is_empty());
         assert!(matches!(
             agent.commit_register_key(refused),
             Err(ActorError::StaleRotation(1))
@@ -1772,7 +1910,7 @@ mod tests {
         let mut agent = TransferAgent::new();
         let foreign = RegisterKeyRotation {
             version: 1,
-            public_key: FeedSecret::random().public_point(),
+            public_key: RegisterSecret::random().public_point(),
         };
         assert!(matches!(
             agent.commit_register_key(foreign),
@@ -1792,8 +1930,7 @@ mod tests {
             salt: random_fr(),
             lock: Fr::from(0u64),
         };
-        let (feed_r, k) =
-            feed::derive(&FeedSecret::random(), &agent.register_public_key());
+        let (feed_r, k, _) = feed::derive(&agent.register_public_key());
         let mut view = ChainView::default();
         view.notes.push(NoteRecord {
             commitment: note.commitment(),
@@ -1829,10 +1966,10 @@ mod tests {
         hold(&mut agent, owner, 5);
         agent.seed_deposit = Some(agent.register[2].commitment);
         agent.register[3].note.lock = LockOpening::freeze().value();
-        agent.register[3].opening = LockOpening::freeze();
+        agent.register[3].lock_terms = LockOpening::freeze();
         let source = |e: &RegisterEntry| OwnedNote {
             note: e.note,
-            opening: e.opening,
+            lock_terms: e.lock_terms,
             commitment: e.commitment,
             leaf_index: e.leaf_index,
             spent: false,
@@ -1841,7 +1978,7 @@ mod tests {
             [0, 0].map(|units| Output {
                 owner,
                 units,
-                opening: LockOpening::NONE,
+                lock_terms: LockOpening::NONE,
                 vpk: agent.wallet.vpk(),
             })
         };
@@ -1854,7 +1991,7 @@ mod tests {
                 note::nullifier(agent.register[0].commitment, &nk),
                 random_fr(),
             ],
-            outputs: vec![agent.register[1].commitment, random_fr()],
+            output_commitments: vec![agent.register[1].commitment, random_fr()],
             withdrawn_units: None,
         });
         view.nullifiers
@@ -1887,12 +2024,12 @@ mod tests {
         hold(&mut agent, owner, 5);
         let deposit = agent.register[0].commitment;
         let frozen = agent.register[1].commitment;
-        agent.register[1].opening = LockOpening::freeze();
-        agent.register[2].opening = LockOpening::freeze();
+        agent.register[1].lock_terms = LockOpening::freeze();
+        agent.register[2].lock_terms = LockOpening::freeze();
         agent.seed_deposit = Some(deposit);
         agent.claims.push(ClaimRecord {
             target: deposit,
-            outputs: [frozen, random_fr()],
+            output_commitments: [frozen, random_fr()],
         });
         let view = ChainView::default();
         let env = env();
@@ -1987,15 +2124,15 @@ mod tests {
             assert_eq!(step.outputs[0].units + step.outputs[1].units, held);
             for out in &step.outputs {
                 if out.owner != agent.owner() {
-                    paid.push((out.owner, out.units, out.opening));
+                    paid.push((out.owner, out.units, out.lock_terms));
                 }
             }
             source_units.push(held);
         }
         assert_eq!(paid.len(), orders.len());
         for o in &orders {
-            let opening = o.hold_until.map_or(LockOpening::NONE, LockOpening::hold);
-            assert!(paid.contains(&(o.owner, o.units, opening)));
+            let lock_terms = o.hold_until.map_or(LockOpening::NONE, LockOpening::hold);
+            assert!(paid.contains(&(o.owner, o.units, lock_terms)));
         }
     }
 
@@ -2121,7 +2258,7 @@ mod tests {
             agent
                 .padding
                 .iter()
-                .all(|k| renewed.contains(&Bytes32::from(k.owner())))
+                .all(|o| renewed.contains(&Bytes32::from(*o)))
         );
     }
 
@@ -2139,7 +2276,7 @@ mod tests {
         send(&mut view, &batch, 100);
 
         agent.stop_renewing(alice).unwrap();
-        let retired = agent.padding[0].owner();
+        let retired = agent.padding[0];
         agent.stop_renewing(retired).unwrap();
         let renewals = agent
             .attestation_batch(&view, &env_at(127), &[], 0)
@@ -2189,14 +2326,15 @@ mod tests {
         assert!(later.batch.owners().any(|o| *o == carol));
     }
 
-    /// The agent's reserved names, and an empty ID, are no investor's: an
-    /// investor under one would count as the agent's, outside every cap. A
-    /// public holder must be a verified investor.
+    /// The register's reserved names, and an empty ID, are no investor's: an
+    /// investor under the agent's would count as the agent's, outside every
+    /// cap, and one under `unknown` would merge with the notes of unknown
+    /// owners. A public holder must be a verified investor.
     #[test]
     fn reserved_ids_and_unverified_public_holders_are_refused() {
         let mut agent = TransferAgent::new();
         let env = env();
-        for id in [AGENT_ID, PADDING_ID, ""] {
+        for id in [AGENT_ID, PADDING_ID, UNKNOWN_ID, ""] {
             assert!(matches!(
                 agent.verify_investor(id, "J1"),
                 Err(ActorError::InvalidInvestorId(_))
@@ -2207,6 +2345,7 @@ mod tests {
             ));
         }
         let (signer, keys) = OwnerKeys::random().split();
+        let signer = CustodySigner::owner(signer);
         let wallet = Wallet::new(keys);
         let registration = wallet.registration(&env, AGENT_ID);
         let signature = signer.sign_registration(&registration).unwrap();
@@ -2247,5 +2386,84 @@ mod tests {
             agent.attestation_batch(&view, &env, &[stranger], 0),
             Err(ActorError::UnknownPublicHolder(_))
         ));
+    }
+
+    /// The agent takes its keys from outside, as an HSM's would be, each in
+    /// its role: its own owner value from one, the claim key hash from the
+    /// other.
+    #[test]
+    fn an_agent_takes_its_keys_from_outside() {
+        let key = |byte: u8| {
+            let mut secret = [0u8; 32];
+            secret[31] = byte;
+            SpendKey::from_secret(&secret).unwrap()
+        };
+        let agent = TransferAgent::with_keys(key(0x0b), key(0x0c));
+        assert_eq!(agent.signer().public_key(), key(0x0b).public_key());
+        assert_eq!(agent.claim_key_hash(), key(0x0c).public_key().key_hash());
+        assert_eq!(
+            agent.owner(),
+            owner_value(&key(0x0b).public_key(), &agent.wallet.keys.nk)
+        );
+    }
+
+    /// A claim prepared, signed apart by the claim signer, as an HSM's
+    /// approval would be, and finished: it is recorded as pending only once
+    /// finished. The approver sees the note claimed, the action and the lock
+    /// terms; the agent's own signer refuses the claim's plan. A signature
+    /// that does not verify leaves no record, and a finish that fails on the
+    /// chain leaves the claim and its signature to retry with.
+    #[test]
+    fn a_claim_is_prepared_signed_and_finished_apart() {
+        let mut agent = TransferAgent::new();
+        let env = env();
+        let alice = record_investor(&mut agent, "INV-ALICE");
+        hold(&mut agent, alice, 100);
+        let target = agent.register[0].commitment;
+        let view = ChainView {
+            commitments: LeanTree::from_leaves(&[target]),
+            ..ChainView::default()
+        };
+
+        let pending = agent
+            .prepare_claim(&env, target, ClaimAction::Freeze)
+            .unwrap();
+        assert!(agent.pending_claims.is_empty());
+        assert_eq!(pending.target(), target);
+        assert!(matches!(pending.action(), ClaimAction::Freeze));
+        assert_eq!(pending.lock_terms()[0], LockOpening::freeze());
+        assert!(matches!(
+            agent.signer().sign_plan(pending.plan(), pending.outputs()),
+            Err(CryptoError::WrongRole)
+        ));
+        let signature = agent
+            .claim_key
+            .sign_plan(pending.plan(), pending.outputs())
+            .unwrap();
+
+        let mut forged = signature;
+        forged[0] ^= 1;
+        assert!(matches!(
+            agent.finish_claim(&pending, forged, &view, &env),
+            Err(ActorError::Crypto(CryptoError::BadSignature))
+        ));
+        assert!(
+            agent
+                .finish_claim(&pending, signature, &ChainView::default(), &env)
+                .is_err(),
+            "a view without the target fails"
+        );
+        assert!(agent.pending_claims.is_empty());
+
+        let built = agent
+            .finish_claim(&pending, signature, &view, &env)
+            .unwrap();
+        assert_eq!(
+            agent.pending_claims,
+            [ClaimRecord {
+                target,
+                output_commitments: built.witness.commitments_out,
+            }]
+        );
     }
 }

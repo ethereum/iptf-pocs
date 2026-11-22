@@ -148,7 +148,8 @@ contract AttestationRegistryTest is Test {
     }
 
     /// @dev The size is set directly: filling 2^20 leaves is not what is tested.
-    ///      The tree's size is the first word of its storage (slot 1).
+    ///      The tree's size and depth are the first two words of its storage
+    ///      (slots 1 and 2); the depth is set to 20, the depth at that size.
     function testTheRegistryStopsAtTheCircuitsTreeCapacity() public {
         uint256 cap = registry.MAX_ATTESTATIONS();
         uint64 expiresAt = _periodEnd();

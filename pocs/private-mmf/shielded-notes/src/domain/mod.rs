@@ -1,3 +1,4 @@
+pub mod custody;
 pub mod feed;
 pub mod grumpkin;
 pub mod keys;

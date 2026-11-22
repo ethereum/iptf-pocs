@@ -29,7 +29,7 @@ contract MultiplierTest is PoolTestBase {
         assertGe(pool.lastMultiplier(), 1.0001e18);
     }
 
-    /// @dev The worked example from the review: at m = 1.5 share-wei per unit,
+    /// @dev A worked example: at m = 1.5 share base units per unit,
     ///      one unit in costs 2 and one unit out pays 1.
     function testRoundingFavoursThePool() public {
         _deposit(alice, 2 - SEED_UNITS);
@@ -131,8 +131,9 @@ contract MultiplierTest is PoolTestBase {
 
     function _checkpoint() internal {
         uint256 units = pool.totalUnits();
+        uint256 epoch = pool.currentEpoch();
         vm.prank(agent);
-        pool.checkpoint(bytes32(0), units);
+        pool.checkpoint(epoch, bytes32(0), units);
     }
 
     function testCheckpointRecordsTheMultiplier() public {
@@ -337,8 +338,9 @@ contract MultiplierHandler is Test {
     ///      never halts the pool.
     function checkpoint() external {
         uint256 units = pool.totalUnits();
+        uint256 epoch = pool.currentEpoch();
         vm.prank(pool.transferAgent());
-        pool.checkpoint(bytes32(0), units);
+        pool.checkpoint(epoch, bytes32(0), units);
         _track();
     }
 

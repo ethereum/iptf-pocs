@@ -79,10 +79,7 @@ mod tests {
     use super::*;
     use crate::{
         domain::{
-            keys::{
-                PlanSigner,
-                SpendKey,
-            },
+            keys::SpendKey,
             tree::MerkleProof,
             witness::{
                 AttestationWitness,

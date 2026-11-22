@@ -298,6 +298,13 @@ contract ShieldedPoolTest is PoolTestBase {
         pool.withdraw(p);
     }
 
+    function testWithdrawRevertsToThePool() public {
+        _deposit(alice, 1000);
+        ShieldedPool.WithdrawParams memory p = _withdrawParams(_leaf(), 1, address(pool));
+        vm.expectRevert(ShieldedPool.RecipientIsPool.selector);
+        pool.withdraw(p);
+    }
+
     function testWithdrawRevertsOnSpentNullifier() public {
         _deposit(alice, 1000);
         bytes32 nullifier = _withdraw(400, bob);
@@ -361,10 +368,11 @@ contract ShieldedPoolTest is PoolTestBase {
     function testCheckpointEmitsTotals() public {
         _deposit(alice, 1000 - SEED_UNITS);
         _reinvest(0.5e18);
+        uint256 epoch = pool.currentEpoch();
         vm.expectEmit(address(pool));
-        emit ShieldedPool.Checkpoint(pool.currentEpoch(), 1500, 1000, 1.5e18, bytes32(uint256(0xabc)));
+        emit ShieldedPool.Checkpoint(epoch, 1500, 1000, 1.5e18, bytes32(uint256(0xabc)));
         vm.prank(agent);
-        pool.checkpoint(bytes32(uint256(0xabc)), 1000);
+        pool.checkpoint(epoch, bytes32(uint256(0xabc)), 1000);
     }
 
     /// @dev A deposit between the agent's snapshot and its checkpoint would pair
@@ -373,14 +381,28 @@ contract ShieldedPoolTest is PoolTestBase {
         _deposit(alice, 1000);
         uint256 snapshot = pool.totalUnits();
         _deposit(alice, 7);
+        uint256 epoch = pool.currentEpoch();
         vm.prank(agent);
         vm.expectRevert(ShieldedPool.UnitsChanged.selector);
-        pool.checkpoint(bytes32(0), snapshot);
+        pool.checkpoint(epoch, bytes32(0), snapshot);
+    }
+
+    /// @dev The hash is salted for the epoch the agent passes; the event must
+    ///      name that epoch, so a checkpoint for another one reverts.
+    function testCheckpointRevertsInAnotherEpoch() public {
+        uint256 epoch = pool.currentEpoch();
+        vm.prank(agent);
+        vm.expectRevert(ShieldedPool.WrongEpoch.selector);
+        pool.checkpoint(epoch - 1, bytes32(0), SEED_UNITS);
+        vm.prank(agent);
+        vm.expectRevert(ShieldedPool.WrongEpoch.selector);
+        pool.checkpoint(epoch + 1, bytes32(0), SEED_UNITS);
     }
 
     function testAgentCallsRejectOthers() public {
+        uint256 epoch = pool.currentEpoch();
         vm.expectRevert(ShieldedPool.NotTransferAgent.selector);
-        pool.checkpoint(bytes32(0), 0);
+        pool.checkpoint(epoch, bytes32(0), 0);
         vm.expectRevert(ShieldedPool.NotTransferAgent.selector);
         pool.recordGrant(bytes32(0));
         vm.expectRevert(ShieldedPool.NotTransferAgent.selector);
@@ -445,13 +467,20 @@ contract ShieldedPoolTest is PoolTestBase {
 
     function testSetVerifierRequiresAContract() public {
         vm.prank(timelock);
-        vm.expectRevert(ShieldedPool.ZeroAddress.selector);
+        vm.expectRevert(ShieldedPool.NoCode.selector);
         pool.setVerifier(address(0x1234));
 
         MockCompositeVerifier next = new MockCompositeVerifier();
         vm.prank(timelock);
         pool.setVerifier(address(next));
         assertEq(address(pool.verifier()), address(next));
+    }
+
+    function testConstructorRequiresVerifierCode() public {
+        ShieldedPool.ConstructorParams memory p = _params();
+        p.verifier = address(0x1234);
+        vm.expectRevert(ShieldedPool.NoCode.selector);
+        new ShieldedPool(p);
     }
 
     function testCompositeVerifierRequiresCodeInEverySlot() public {
@@ -485,11 +514,12 @@ contract ShieldedPoolTest is PoolTestBase {
         vm.prank(timelock);
         pool.setTransferAgent(bob);
 
+        uint256 epoch = pool.currentEpoch();
         vm.prank(agent);
         vm.expectRevert(ShieldedPool.NotTransferAgent.selector);
-        pool.checkpoint(bytes32(0), SEED_UNITS);
+        pool.checkpoint(epoch, bytes32(0), SEED_UNITS);
         vm.prank(bob);
-        pool.checkpoint(bytes32(0), SEED_UNITS);
+        pool.checkpoint(epoch, bytes32(0), SEED_UNITS);
     }
 
     function testSetTransferAgentRejectsZero() public {
@@ -514,7 +544,8 @@ contract ShieldedPoolTest is PoolTestBase {
 
     function testConstructorRejectsEpochMismatchWithRegistry() public {
         ShieldedPool.ConstructorParams memory p = _params();
-        p.attestationRegistry = address(new AttestationRegistry(3600, 30, 3, 1, agent, timelock));
+        p.attestationRegistry =
+            address(new AttestationRegistry(3600, MAX_ATTESTATION_EPOCHS, OVERLAP_EPOCHS, MIN_BATCH, agent, timelock));
         vm.expectRevert(ShieldedPool.WrongEpochSeconds.selector);
         new ShieldedPool(p);
     }
@@ -525,7 +556,11 @@ contract ShieldedPoolTest is PoolTestBase {
     function testConstructorRejectsANonDailyEpoch() public {
         ShieldedPool.ConstructorParams memory p = _params();
         p.epochSeconds = 7 * EPOCH_SECONDS;
-        p.attestationRegistry = address(new AttestationRegistry(7 * EPOCH_SECONDS, 30, 3, 1, agent, timelock));
+        p.attestationRegistry = address(
+            new AttestationRegistry(
+                7 * EPOCH_SECONDS, MAX_ATTESTATION_EPOCHS, OVERLAP_EPOCHS, MIN_BATCH, agent, timelock
+            )
+        );
         vm.expectRevert(ShieldedPool.WrongEpochSeconds.selector);
         new ShieldedPool(p);
     }

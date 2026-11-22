@@ -159,9 +159,10 @@ MUTATIONS = [
         "        if (p.units == 0) revert ZeroUnits();\n        if (p.recipient",
         "        if (p.recipient")),
     ("W zero recipient", P, drop_line("        if (p.recipient == address(0)) revert ZeroAddress();")),
+    ("W recipient not the pool", P, drop_line("        if (p.recipient == address(this)) revert RecipientIsPool();")),
     ("W epoch", P, swap(
-        "        if (p.recipient == address(0)) revert ZeroAddress();\n        _checkEpoch(p.epoch);\n",
-        "        if (p.recipient == address(0)) revert ZeroAddress();\n")),
+        "        if (p.recipient == address(this)) revert RecipientIsPool();\n        _checkEpoch(p.epoch);\n",
+        "        if (p.recipient == address(this)) revert RecipientIsPool();\n")),
     ("W spent nullifier", P, drop_line("        if (nullifiers[p.nullifier]) revert NullifierSpent();")),
     ("W commitment root", P, swap(
         "        if (!isKnownRoot(p.commitmentRoot)) revert UnknownRoot();\n"
@@ -204,6 +205,10 @@ MUTATIONS = [
     ("M empty pool returns S", P, swap("        if (totalUnits == 0) return lastMultiplier;", "        if (totalUnits == 0) return S;")),
     # transfer agent
     ("A agent only", P, drop_line("        if (msg.sender != transferAgent) revert NotTransferAgent();")),
+    ("A checkpoint epoch", P, drop_line("        _checkEpoch(epoch);")),
+    ("A checkpoint not reentrant", P, swap(
+        "        external\n        nonReentrant\n        onlyTransferAgent\n",
+        "        external\n        onlyTransferAgent\n")),
     ("A checkpoint snapshot", P, drop_line("        if (totalUnits != expectedUnits) revert UnitsChanged();")),
     ("A checkpoint latches", P, drop_line("                halted = true;")),
     ("A checkpoint records", P, swap("        } else {\n            lastMultiplier = m;\n        }", "        }")),
@@ -218,7 +223,8 @@ MUTATIONS = [
     ("G clear records", P, swap(
         "        uint256 m = multiplier();\n        lastMultiplier = m;\n        emit HaltCleared(m);",
         "        uint256 m = multiplier();\n        emit HaltCleared(m);")),
-    ("G verifier has code", P, drop_line("        if (newVerifier.code.length == 0) revert ZeroAddress();")),
+    ("G verifier has code", P, drop_line("        if (newVerifier.code.length == 0) revert NoCode();")),
+    ("G constructor verifier has code", P, drop_line("        if (p.verifier.code.length == 0) revert NoCode();")),
     ("G claim key hash canonical", P, drop_line(
         "        if (uint256(newClaimKeyHash) >= PublicInputs.BN254_MODULUS) revert NonCanonicalClaimKeyHash();")),
     ("G rearm event", P, drop_line("        emit GuardianRearmed();")),
@@ -270,8 +276,8 @@ MUTATIONS = [
         "return DEPOSIT_VERIFIER.verify(proof, publicInputs);", "return WITHDRAW_VERIFIER.verify(proof, publicInputs);")),
     # one role check removed at a time, per gated function
     ("A checkpoint agent only", P, swap(
-        "function checkpoint(bytes32 registerHash, uint256 expectedUnits) external onlyTransferAgent {",
-        "function checkpoint(bytes32 registerHash, uint256 expectedUnits) external {")),
+        "        nonReentrant\n        onlyTransferAgent\n    {",
+        "        nonReentrant\n    {")),
     ("A recordGrant agent only", P, swap(
         "function recordGrant(bytes32 scopeCommitment) external onlyTransferAgent {",
         "function recordGrant(bytes32 scopeCommitment) external {")),

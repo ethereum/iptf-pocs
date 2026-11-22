@@ -5,8 +5,8 @@ use num_bigint::BigUint;
 
 use crate::error::CryptoError;
 
-/// The crate's port currency for every field-element-shaped value crossing a module
-/// boundary. Construct from untrusted bytes only through `TryFrom<Bytes32> for Fr`.
+/// Every field-element-shaped value that crosses a module boundary.
+/// Construct from untrusted bytes only through `TryFrom<Bytes32> for Fr`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Bytes32([u8; 32]);
 
@@ -34,7 +34,7 @@ impl fmt::Display for Bytes32 {
     }
 }
 
-/// The one total decode function from untrusted bytes to a field element. Rejects any
+/// Decodes untrusted bytes to a field element, the only way to do so. Rejects any
 /// value at or above `BN254_MODULUS`; `ark_ff::PrimeField::from_be_bytes_mod_order`
 /// would silently reduce it instead, letting `x + p` and `x` collide.
 impl TryFrom<Bytes32> for Fr {
@@ -55,42 +55,8 @@ impl From<Fr> for Bytes32 {
     }
 }
 
-/// A transaction hash: the keccak of a signed transaction, not a field element.
-/// `ports::chain::ChainWriter` returns this rather than `Bytes32`, since a keccak
-/// digest routinely exceeds the BN254 modulus and `Bytes32`'s `Fr` conversion would
-/// reject it.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TxHash(pub [u8; 32]);
-
-impl From<[u8; 32]> for TxHash {
-    fn from(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-}
-
-impl AsRef<[u8]> for TxHash {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for TxHash {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "TxHash(0x{})", hex::encode(self.0))
-    }
-}
-
-impl fmt::Display for TxHash {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "0x{}", hex::encode(self.0))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Epoch(pub u64);
-
-/// An Ethereum address. Always below `2^160`, so the field-element conversion the SPEC
-/// calls `token < 2^160` is infallible: 20 bytes never reach the BN254 modulus.
+/// An Ethereum address. Always below `2^160`, so its field-element conversion is
+/// infallible: 20 bytes never reach the BN254 modulus.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Address([u8; 20]);
 

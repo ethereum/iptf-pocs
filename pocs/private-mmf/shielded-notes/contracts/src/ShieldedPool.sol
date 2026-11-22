@@ -22,8 +22,9 @@ import {LeanIMT, LeanIMTData} from "@zk-kit/packages/lean-imt/contracts/LeanIMT.
 ///      multiplier check and update. Insertion and the event MUST land before
 ///      the token call, or a reentrant transfer hook could interleave its own
 ///      leaves ahead of the outer call's event; LeanIMT is positional, so that
-///      divergence would be permanent. The three value-moving entry points are
-///      `nonReentrant`.
+///      divergence would be permanent. The three value-moving entry points and
+///      `checkpoint` are `nonReentrant`: a checkpoint from inside a token call
+///      could read m mid-operation and latch a false halt.
 contract ShieldedPool is AccessControl, ReentrancyGuard {
     using SafeERC20 for IERC20;
     using LeanIMT for LeanIMTData;
@@ -63,17 +64,28 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
     ///         withdrawals revert until governance clears it.
     bool public halted;
 
+    /// @notice The composite verifier for the three circuits.
     IVerifier public verifier;
+    /// @notice Poseidon1 of the claim key's four 128-bit limbs; claim-path
+    ///         proofs open it.
     bytes32 public claimKeyHash;
+    /// @notice The account that checkpoints, records grants and rotates the
+    ///         register key.
     address public transferAgent;
 
+    /// @notice The register key `tpk` on Grumpkin, which every proof's feed is
+    ///         encrypted to, and its version, one more per rotation.
     uint256 public registerKeyX;
     uint256 public registerKeyY;
     uint64 public registerKeyVersion;
 
+    /// @notice Deposits, transfers and withdrawals revert before this epoch.
     uint256 public pausedUntilEpoch;
+    /// @notice Pause epochs spent in the current window, and when it started.
     uint256 public pauseBudgetSpent;
     uint256 public pauseWindowStart;
+    /// @notice False once the guardian has spent its budget, until governance
+    ///         rearms it.
     bool public guardianArmed;
 
     event Deposit(
@@ -115,6 +127,8 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
     error ZeroUnits();
     error EmptyPool();
     error ZeroAddress();
+    error NoCode();
+    error RecipientIsPool();
     error EpochSecondsTooLarge();
     error WrongEpochSeconds();
     error MultiplierDecreased();
@@ -159,6 +173,7 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         ) {
             revert ZeroAddress();
         }
+        if (p.verifier.code.length == 0) revert NoCode();
         if (p.epochSeconds != CIRCUIT_EPOCH_SECONDS) revert WrongEpochSeconds();
         if (p.epochSeconds > block.timestamp) revert EpochSecondsTooLarge();
         if (uint256(p.claimKeyHash) >= PublicInputs.BN254_MODULUS) revert NonCanonicalClaimKeyHash();
@@ -357,6 +372,8 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
 
         if (p.units == 0) revert ZeroUnits();
         if (p.recipient == address(0)) revert ZeroAddress();
+        // Paid to the pool, the shares would stay in it while the units burn.
+        if (p.recipient == address(this)) revert RecipientIsPool();
         _checkEpoch(p.epoch);
         if (nullifiers[p.nullifier]) revert NullifierSpent();
         if (!isKnownRoot(p.commitmentRoot)) revert UnknownRoot();
@@ -381,11 +398,18 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
     ///         feed and the nullifier set and checked its units total against U.
     ///         `expectedUnits` is U in that snapshot: a deposit or withdrawal
     ///         landing in between would pair the hash with other totals, so the
-    ///         checkpoint reverts and the agent takes a new snapshot.
-    function checkpoint(bytes32 registerHash, uint256 expectedUnits) external onlyTransferAgent {
+    ///         checkpoint reverts and the agent takes a new snapshot. `epoch` is
+    ///         the one the hash is salted for and must be the current one, so the
+    ///         event names the epoch whose salt opens the hash.
+    function checkpoint(uint256 epoch, bytes32 registerHash, uint256 expectedUnits)
+        external
+        nonReentrant
+        onlyTransferAgent
+    {
+        _checkEpoch(epoch);
         if (totalUnits != expectedUnits) revert UnitsChanged();
         uint256 m = multiplier();
-        emit Checkpoint(currentEpoch(), IERC20(TOKEN).balanceOf(address(this)), totalUnits, m, registerHash);
+        emit Checkpoint(epoch, IERC20(TOKEN).balanceOf(address(this)), totalUnits, m, registerHash);
         if (m < lastMultiplier) {
             if (!halted) {
                 halted = true;
@@ -454,8 +478,10 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         emit HaltCleared(m);
     }
 
+    /// @notice Timelocked. Replaces the composite verifier, so the three
+    ///         circuits' verifiers change together, at once.
     function setVerifier(address newVerifier) external onlyRole(DEFAULT_ADMIN_ROLE) {
-        if (newVerifier.code.length == 0) revert ZeroAddress();
+        if (newVerifier.code.length == 0) revert NoCode();
         verifier = IVerifier(newVerifier);
         emit VerifierSet(newVerifier);
     }
