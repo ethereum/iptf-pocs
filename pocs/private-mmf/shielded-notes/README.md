@@ -77,6 +77,16 @@ SN_USE_MOCK_PROOFS=1 cargo test --release --test flows --features test-mocks
 
 Under mocks the contract-level checks and the public inputs still hold, and the circuit-level ones become vacuous. `forge test` uses accepting mock verifiers throughout; the generated verifiers are exercised by the end-to-end flows with real proofs.
 
+### Demo traces
+
+`tests/stories.rs` records six stories of the fund as demo traces in `traces/`, in the format of [crates/trace-recorder/SPEC.md](../../../crates/trace-recorder/SPEC.md), version 2: day 1's subscriptions, a transfer with custody approval, a redemption, a freeze and its release, a freeze and a seizure, and a lock-up. Every run records and checks its trace, and fails if the committed trace says something else; `--features trace` writes them, with real proofs only:
+
+```bash
+cargo test --release --test stories --features trace -- --test-threads=1
+cargo test --release --test committed_traces                                    # parses and opens every committed trace
+SN_USE_MOCK_PROOFS=1 cargo test --release --test stories --features test-mocks   # the stories with mock proofs
+```
+
 ### Removal checks
 
 ```bash
@@ -169,7 +179,9 @@ shielded-notes/
 ├── src/                        Rust: domain/ (keys, notes, plan, feed, trees, witnesses,
 │                               custody signer), ports/ and adapters/ (prover, signer),
 │                               crypto/, chain, client, wallet, transfer agent, types, errors
-├── tests/                      end-to-end flows, tree parity, the benchmark; common/, the harness
+├── tests/                      end-to-end flows, tree parity, the benchmark, the traced stories;
+│                               common/, the harness and the trace recorder
+├── traces/                     demo traces of the stories (crates/trace-recorder)
 ├── examples/                   sign_digest, for the circuit test fixtures
 └── scripts/                    generate-verifiers.sh, mutate-circuits.py, mutate-contracts.py
 ```

@@ -7,6 +7,8 @@
 
 #![allow(dead_code)]
 
+pub mod trace;
+
 use std::{
     io::Read,
     path::PathBuf,
@@ -238,12 +240,15 @@ impl Harness {
 
     /// Moves the chain's clock `epochs` days ahead and mines a block there.
     pub async fn advance_epochs(&self, epochs: u64) {
+        self.advance_seconds(epochs * shielded_notes::EPOCH_SECONDS)
+            .await;
+    }
+
+    /// Moves the chain's clock `seconds` ahead and mines a block there.
+    pub async fn advance_seconds(&self, seconds: u64) {
         let _: serde_json::Value = self
             .provider(AGENT)
-            .raw_request(
-                "evm_increaseTime".into(),
-                (epochs * shielded_notes::EPOCH_SECONDS,),
-            )
+            .raw_request("evm_increaseTime".into(), (seconds,))
             .await
             .expect("evm_increaseTime");
         self.mine().await;

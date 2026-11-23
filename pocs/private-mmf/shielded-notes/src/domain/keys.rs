@@ -274,6 +274,14 @@ impl ViewingKey {
         Self(K256SecretKey::generate_from_rng(&mut rand::rng()))
     }
 
+    /// A fixed key, as a demo trace needs: its header prints the keys that open
+    /// its notes.
+    pub fn from_secret(bytes: &[u8]) -> Result<Self, CryptoError> {
+        K256SecretKey::from_slice(bytes)
+            .map(Self)
+            .map_err(|_| CryptoError::InvalidKey)
+    }
+
     pub fn public_key(&self) -> ViewingPubkey {
         ViewingPubkey(self.0.public_key())
     }

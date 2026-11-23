@@ -4,6 +4,8 @@
 - `common/`: their harness: the chain and deployment, the investors, and the steps the flows share (onboarding, the aggregate deposit, the hand-out).
 - `tree_parity.rs`: the Rust tree against the contracts' LeanIMT.
 - `bench.rs`: the costs per operation, ignored by default.
+- `stories.rs`: six stories of the fund, recorded as demo traces in `../traces/` by `common/trace.rs`.
+- `committed_traces.rs`: parses every committed trace and opens its notes, with no chain or prover.
 
 How to run them is in the [README](../README.md#test).
 

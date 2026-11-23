@@ -39,9 +39,14 @@ alloy = { version = "1", features = [
     "rpc-types",
 ] }
 
+[dev-dependencies]
+trace-recorder = { path = "../../../crates/trace-recorder" }
+
 [features]
 default = []
 test-mocks = []
+# Writes the recorded scenarios as `traces/<scenario>.jsonl`.
+trace = []
 
 [lints.rust]
 private_interfaces = "deny"
