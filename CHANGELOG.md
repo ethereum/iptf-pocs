@@ -24,6 +24,9 @@ Use `[repo]` for repository-wide changes (CI, templates, docs).
 
 ## Unreleased
 
+### [private-broadcasting]
+- **Added**: `README.md` and `REQUIREMENTS.md` for private transaction broadcasting. The first PoC is an encrypted mempool on a permissioned chain, with a private relay and a plaintext mempool as baselines; its scope is in `encrypted-mempool/SPEC.md`, whose protocol sections are still to come.
+
 ### [private-mmf]
 - **Added**: six shielded-notes stories recorded as demo traces in `shielded-notes/traces/`, in trace format version 2: day one's three subscriptions, a transfer with custody approval, a redemption, a freeze then a release, a freeze then a seizure, and a lock-up. Every step has `plain` copy, and `state` artifacts carry what the format has no place for: the pool's totals and multiplier, each holding valued in shares, the transfer agent's register, and the day's orders, closed at a 14:00 UTC cut-off. Every run of `tests/stories.rs` checks its trace, and fails when `tests/common/trace.rs` no longer says what the committed trace says. The `trace` feature writes the traces, and refuses to under mock proofs. `tests/committed_traces.rs` checks every committed trace without a chain or a prover.
 - **Added**: `ViewingKey::from_secret`, so a trace can use the fixed keys its header prints.
